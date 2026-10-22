@@ -37,7 +37,7 @@ export interface SyncStatus {
   lastError: string | null; report: ImportReport | null; dataVersion: string;
 }
 
-export interface Cost { low: string; high: string; unpriced: number; priced: number; ranged: number }
+export interface Cost { low: string; high: string; unpriced: number; priced: number; ranged: number; unpricedCalls: number }
 export interface Totals extends Tokens {
   cost: Cost; calls: number; chats: number; uncached: number | null;
   incomplete: number; models: string[];

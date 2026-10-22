@@ -1,0 +1,67 @@
+import { useEffect, useState } from 'react';
+import type { Breakdown, Overview as OverviewData, Period, Totals } from '../shared/types';
+import type { Config } from './api';
+import { api, query } from './api';
+import { Chart, metricNames, type Metric } from './Chart';
+import { compact, costNote, costValue, dateOnly, exact, palette, usd } from './format';
+import { CostDisplay, Empty, ErrorBox, Loading, Panel } from './ui';
+
+export interface Filters { project: string; model: string; scope: 'user' | 'service' | 'all' }
+export function FilterSelects({ value, change, config }: { value: Filters; change: (next: Filters) => void; config: Config }) {
+  return <div className="filter-selects"><label className="select-label"><span>Проект</span><select aria-label="Фильтр проекта" value={value.project} onChange={e => change({ ...value, project: e.target.value })}><option value="">Все проекты</option>{config.options.projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select></label><label className="select-label"><span>Модель</span><select aria-label="Фильтр модели" value={value.model} onChange={e => change({ ...value, model: e.target.value })}><option value="">Все модели</option>{config.options.models.map(m => <option key={m}>{m}</option>)}</select></label><label className="select-label scope-select"><span>Чаты</span><select aria-label="Тип чатов" value={value.scope} onChange={e => change({ ...value, scope: e.target.value as Filters['scope'] })}><option value="user">Пользовательские</option><option value="service">Служебные</option><option value="all">Все записи</option></select></label></div>;
+}
+function Sparkline({ values, color = '#a79bff' }: { values: number[]; color?: string }) {
+  const max = Math.max(...values, 1), stride = Math.max(1, Math.floor(values.length / 60));
+  const sample = values.filter((_, i) => i % stride === 0);
+  const points = sample.map((v, i) => `${i / Math.max(1, sample.length - 1) * 240},${40 - v / max * 36}`).join(' ');
+  return <svg className="sparkline" viewBox="0 0 240 44" preserveAspectRatio="none" aria-hidden="true"><polyline points={points} stroke={color} strokeWidth="1.7" fill="none" vectorEffect="non-scaling-stroke" /></svg>;
+}
+function BreakdownPanel({ title, rows, metric, onFilter }: { title: string; rows: Breakdown[]; metric: Metric; onFilter: (id: string) => void }) {
+  const value = (t: Totals) => metric === 'cost' ? Number(t.cost.low) : t[metric] || 0;
+  const max = Math.max(...rows.map(r => value(r.totals)), 1);
+  return <Panel title={title} subtitle={metric === 'cost' ? 'Оценка API за выбранный период' : `${metricNames[metric]} за выбранный период`}>
+    {!rows.length ? <p className="muted compact-empty">Нет данных за этот период</p> : <div className="breakdown-list">{rows.slice(0, 8).map((row, index) => <button key={row.id} className="breakdown-item" onClick={() => onFilter(row.id)} title={`Показать ${row.name}`}><div className="breakdown-top"><span className="breakdown-name"><i style={{ backgroundColor: palette[index % palette.length] }} />{row.name}</span><span>{metric === 'cost' ? costValue(row.totals.cost, row.totals.calls) : compact(row.totals[metric])}</span></div><span className="bar-track"><span style={{ width: `${Math.max(1, value(row.totals) / max * 100)}%`, backgroundColor: palette[index % palette.length] }} /></span>{row.totals.cost.unpriced > 0 && metric === 'cost' && <small className="amber">{costNote(row.totals)}</small>}</button>)}</div>}
+  </Panel>;
+}
+export function Overview({ config, filters, setFilters, revision, onDay }: { config: Config; filters: Filters; setFilters: (f: Filters) => void; revision: string; onDay: (day: string) => void }) {
+  const [period, setPeriod] = useState<Period>('7');
+  const [metric, setMetric] = useState<Metric>('cost');
+  const [table, setTable] = useState(false);
+  const [data, setData] = useState<OverviewData | null>(null);
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController(); setLoading(true); setError('');
+    api<OverviewData>(`overview?${query({ period, ...filters })}`, undefined, controller.signal).then(setData).catch(e => { if (!controller.signal.aborted) setError(e.message); }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [period, filters.project, filters.model, filters.scope, revision, retry]);
+  const values = (key: keyof Totals | 'cost') => data?.series.map(point => Object.values(point.models).reduce((n, t) => n + (key === 'cost' ? Number(t.cost.low) : typeof t[key] === 'number' ? t[key] as number : 0), 0)) || [];
+  const totals = data?.totals;
+  const bucketNames = { hour: 'По часам', day: 'По дням', week: 'По неделям', month: 'По месяцам' };
+  return <div className="view-content">
+    <section className="filter-panel"><div className="segmented periods" aria-label="Период">{([['today', 'Сегодня'], ['7', '7 дней'], ['30', '30 дней'], ['all', 'Всё время']] as const).map(([id, label]) => <button key={id} className={period === id ? 'selected' : ''} aria-pressed={period === id} onClick={() => setPeriod(id)}>{label}</button>)}</div><FilterSelects value={filters} change={setFilters} config={config} /></section>
+    {error && <ErrorBox message={error} retry={() => setRetry(n => n + 1)} />}
+    {!data ? <Loading /> : <div className={loading ? 'data-content updating' : 'data-content'} aria-busy={loading}>
+      <div className="section-kicker"><span>{dateOnly(data.start, config.settings.timezone)} — {dateOnly(data.end, config.settings.timezone)}</span><span>{loading ? 'Обновляем…' : `${exact(totals!.calls)} ответов модели`} <span className="dot-separator">·</span> {config.settings.timezone}</span></div>
+      <div className="stats-grid">
+        <section className="stat-card featured"><div className="stat-label"><span>Оценка по тарифам API</span><span className="pill">USD · {config.prices.scenario}</span></div><CostDisplay totals={totals!} large /><p className="subscription-note">Эквивалент API, а не списание по подписке</p><div className="cost-secondary"><div><span>В среднем за день</span><strong>{totals!.cost.priced ? usd(Number(totals!.cost.low) / data.days) : '—'}</strong></div><div><span>Самый дорогой день</span><strong>{data.bestDay && totals!.cost.priced ? usd(data.bestDay.cost) : '—'}{data.bestDay && <small>{data.bestDay.day.split('-').reverse().slice(0, 2).join('.')}</small>}</strong></div></div><Sparkline values={values('cost')} /></section>
+        {([
+          ['Всего токенов', totals!.total, 'total', '#a79bff', 'Вход + выход'],
+          ['Выход', totals!.output, 'output', '#47cbb0', 'Включая reasoning'],
+          ['Чтение кэша', totals!.cached, 'cached', '#77afe9', 'В составе входных токенов'],
+          ['Обычный вход', totals!.uncached, 'uncached', '#e6ab69', 'Без чтения и записи кэша'],
+          ['Пользовательские чаты', totals!.chats, 'chats', '#da87ba', 'С событиями за период'],
+          ['Запись кэша', totals!.write, 'write', '#a9ce76', 'В составе входных токенов'],
+        ] as const).map(([label, number, key, color, hint]) => <section key={key} className="stat-card"><span className="stat-label">{key === 'chats' && filters.scope !== 'user' ? 'Чаты' : label}</span><strong className="stat-number" title={exact(number)}>{compact(number)}</strong><span className="stat-exact">{exact(number)}{key === 'output' && totals!.reasoning !== null && <span> · {compact(totals!.reasoning)} reasoning</span>}</span><span className="stat-hint">{hint}</span><Sparkline values={values(key)} color={color} /></section>)}
+      </div>
+      {(totals!.cost.unpriced > 0 || totals!.incomplete > 0 || data.coverage.missingUsage > 0) && <div className="notice warning"><span><strong>Есть неполные данные.</strong> {totals!.cost.unpriced > 0 && `${exact(totals!.cost.unpriced)} токенов без оценки API. `}{data.coverage.missingUsage > 0 && `У ${exact(data.coverage.missingUsage)} чатов нет подробного расхода: он не распределён по графику. `}{data.coverage.unmatchedTotals > 0 && `Итоги каталога без событий: ${exact(data.coverage.unmatchedTotals)} токенов. `}Подробности доступны в диагностике.</span></div>}
+      <Panel title={`${metricNames[metric]} ${data.bucket === 'hour' ? 'по часам' : data.bucket === 'week' ? 'по неделям' : data.bucket === 'month' ? 'по месяцам' : 'по дням'}`} subtitle={`${bucketNames[data.bucket]} · ${config.settings.timezone}${!table && (data.bucket === 'hour' || data.bucket === 'day') ? ' · нажмите столбец, чтобы открыть чаты дня' : ''}`} actions={<div className="segmented"><button className={!table ? 'selected' : ''} aria-pressed={!table} onClick={() => setTable(false)}>График</button><button className={table ? 'selected' : ''} aria-pressed={table} onClick={() => setTable(true)}>Таблица</button></div>} className="chart-panel">
+        <div className="metric-tabs" aria-label="Показатель">{(Object.keys(metricNames) as Metric[]).map(m => <button key={m} className={metric === m ? 'active' : ''} aria-pressed={metric === m} onClick={() => setMetric(m)}>{metricNames[m]}</button>)}</div>
+        {!data.totals.calls ? <Empty title="За этот период нет событий расхода">Выберите другой период или фильтры. Если история ещё импортируется, данные появятся автоматически.</Empty> : table ? <div className="table-scroll"><table><thead><tr><th>Интервал</th><th>Модель</th><th>Все токены</th><th>Вход</th><th>Выход</th><th>Чтение кэша</th><th>Запись кэша</th><th>Оценка API</th></tr></thead><tbody>{data.series.flatMap(point => Object.entries(point.models).map(([model, t]) => <tr key={`${point.key}-${model}`}><td>{data.bucket === 'day' || data.bucket === 'hour' ? <button className="text-button" onClick={() => onDay(point.key.slice(0, 10))}>{point.label}</button> : point.label}</td><td className="model-cell">{model}</td><td>{exact(t.total)}</td><td>{exact(t.input)}</td><td>{exact(t.output)}</td><td>{exact(t.cached)}</td><td>{exact(t.write)}</td><td title={costNote(t)}>{costValue(t.cost, t.calls)}{t.cost.unpriced > 0 && <span className="amber"> *</span>}</td></tr>))}</tbody></table></div> : <Chart overview={data} metric={metric} onDay={onDay} />}
+        <div className="chart-footnote"><span>{metric === 'cost' ? 'Столбцы показывают нижнюю границу оценки. Диапазон и неполные тарифы — в подсказках.' : 'Кэш входит во вход, reasoning — в выход. Подкатегории не прибавляются повторно.'}</span><span>Снимок цен: {config.prices.verifiedAt}</span></div>
+      </Panel>
+      <div className="two-columns"><BreakdownPanel title="По моделям" rows={data.byModel} metric={metric} onFilter={model => setFilters({ ...filters, model })} /><BreakdownPanel title="По проектам" rows={data.byProject} metric={metric} onFilter={project => setFilters({ ...filters, project })} /></div>
+    </div>}
+  </div>;
+}

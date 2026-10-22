@@ -9,7 +9,7 @@ export { prices };
 // Keep the smallest published per-token rate even when summing near the safe
 // integer token limit. Do not change decimal.js global configuration.
 const Money=Decimal.clone({precision:40});
-export const emptyCost = ():Cost=>({low:'0',high:'0',priced:0,unpriced:0,ranged:0});
+export const emptyCost = ():Cost=>({low:'0',high:'0',priced:0,unpriced:0,ranged:0,unpricedCalls:0});
 export const emptyTotals = ():Totals=>({input:0,output:0,cached:0,write:0,reasoning:0,total:0,uncached:0,cost:emptyCost(),calls:0,chats:0,incomplete:0,models:[]});
 const resolvedModel=(e:UsageEvent,aliases:Record<string,string>)=>e.model && (Object.hasOwn(aliases,e.model)?aliases[e.model]:e.model);
 const knownToken=(n:number|null):n is number=>n!==null&&Number.isSafeInteger(n)&&n>=0;
@@ -19,7 +19,7 @@ export function priceEvent(e:UsageEvent,aliases:Record<string,string>={},forceLo
   const rate=e.provider==='openai' ? prices.models.find(p=>p.id===model) : undefined;
   const write=e.write ?? (rate?.write30===null ? 0 : null);
   if (!rate || !knownToken(e.input) || !knownToken(e.output) || !knownToken(e.cached) || !knownToken(write) || e.cached+write>e.input || (write>0 && rate.write30===null)) {
-    result.unpriced=e.total??0;return result;
+    result.unpriced=e.total??0;result.unpricedCalls=1;return result;
   }
   const long=(forceLong&&rate.longContextScope==='session') || e.input>rate.threshold,inputMultiplier=long?2:1,outputMultiplier=long?1.5:1;
   const base=new Money(e.input-e.cached-write).mul(rate.input).add(new Money(e.cached).mul(rate.cached)).mul(inputMultiplier).add(new Money(e.output).mul(rate.output).mul(outputMultiplier));
@@ -32,7 +32,7 @@ export function mergeTotals(a:Totals,b:Totals):Totals {
   const t={...a};
   for (const k of tokenFields) t[k]=a[k]===null||b[k]===null?null:a[k]!+b[k]!;
   t.uncached=a.uncached===null||b.uncached===null?null:a.uncached+b.uncached;
-  t.cost={low:new Money(a.cost.low).add(b.cost.low).toString(),high:new Money(a.cost.high).add(b.cost.high).toString(),priced:a.cost.priced+b.cost.priced,unpriced:a.cost.unpriced+b.cost.unpriced,ranged:a.cost.ranged+b.cost.ranged};
+  t.cost={low:new Money(a.cost.low).add(b.cost.low).toString(),high:new Money(a.cost.high).add(b.cost.high).toString(),priced:a.cost.priced+b.cost.priced,unpriced:a.cost.unpriced+b.cost.unpriced,ranged:a.cost.ranged+b.cost.ranged,unpricedCalls:a.cost.unpricedCalls+b.cost.unpricedCalls};
   t.calls+=b.calls;t.chats+=b.chats;t.incomplete+=b.incomplete;t.models=[...new Set([...a.models,...b.models])];return t;
 }
 export function periodBounds(period:Period,timezone:string,now=Date.now(),first=now) {
@@ -69,7 +69,7 @@ class Aggregate {
     for(const k of tokenFields)a[k]=a[k]===null||b[k]===null?null:a[k]!+b[k]!;
     a.uncached=a.uncached===null||b.uncached===null?null:a.uncached+b.uncached;
     a.calls+=b.calls;a.incomplete+=b.incomplete;
-    a.cost.priced+=b.cost.priced;a.cost.unpriced+=b.cost.unpriced;a.cost.ranged+=b.cost.ranged;
+    a.cost.priced+=b.cost.priced;a.cost.unpriced+=b.cost.unpriced;a.cost.ranged+=b.cost.ranged;a.cost.unpricedCalls+=b.cost.unpricedCalls;
     this.low=this.low.add(e.low);this.high=this.high.add(e.high);
     this.chats.add(e.root);for(const model of b.models)this.models.add(model);
   }
@@ -181,7 +181,7 @@ export class Analytics {
   familyEvents(id:string) {return this.root(id)===id?(this.familyMap.get(id)||[]):(this.eventMap.get(id)||[]);}
   private missingTotals(thread:Thread):Totals {
     const totals=emptyTotals();for(const k of tokenFields)totals[k]=null;
-    totals.total=thread.dbTokens;totals.uncached=null;totals.incomplete=1;totals.cost.unpriced=thread.dbTokens??0;return totals;
+    totals.total=thread.dbTokens;totals.uncached=null;totals.incomplete=1;totals.cost.unpriced=thread.dbTokens??0;totals.cost.unpricedCalls=1;return totals;
   }
   row(id:string,own=false):HistoryRow {
     const thread=this.threads.get(id)!;const events=own?(this.eventMap.get(id)||[]):this.familyEvents(id);
@@ -195,7 +195,7 @@ export class Analytics {
     const warnings:string[]=[];
     if(members.some(t=>!t.available))warnings.push('source_unavailable');if(!thread.originator)warnings.push('origin_unknown');
     if(!events.length)warnings.push('no_usage');else if(missing.length)warnings.push('partial_usage');
-    if(totals.cost.unpriced)warnings.push('unpriced');if(totals.cost.ranged)warnings.push('cache_range');
+    if(totals.cost.unpriced||totals.cost.unpricedCalls)warnings.push('unpriced');if(totals.cost.ranged)warnings.push('cache_range');
     if(thread.lastMessageAt===null)warnings.push('catalog_date');
     return {thread,totals,...turnDuration(this.turnMap.get(id)||[]),children,warnings};
   }

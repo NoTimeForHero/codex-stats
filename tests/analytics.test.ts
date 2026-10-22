@@ -23,6 +23,9 @@ describe('API estimates',()=>{
   it('keeps unknown provider, model and missing categories unpriced',()=>{
     for(const e of [event({provider:'other'}),event({model:'unknown'}),event({cached:null})]){const c=priceEvent(e);expect(c.low).toBe('0');expect(c.unpriced).toBe(1100000);}
   });
+  it('does not confuse unknown token volume with a fully priced zero-cost call',()=>{
+    const cost=priceEvent(event({input:null,output:null,total:null}));expect(cost.unpriced).toBe(0);expect(cost.unpricedCalls).toBe(1);
+  });
   it('supports an explicit alias without applying OpenAI prices to other providers',()=>{
     expect(priceEvent(event({model:'alias'}),{alias:'gpt-6.1-sol'}).priced).toBe(1100000);
     expect(priceEvent(event({model:'alias',provider:'other'}),{alias:'gpt-6.1-sol'}).unpriced).toBe(1100000);
