@@ -1,0 +1,471 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.IO.Pipes;
+using System.Linq;
+using System.Net.Http;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+
+[assembly: System.Reflection.AssemblyTitle("Codex Stats")]
+[assembly: System.Reflection.AssemblyDescription("Локальная статистика Codex GUI для Windows и WSL")]
+[assembly: System.Reflection.AssemblyCompany("Codex Stats")]
+[assembly: System.Reflection.AssemblyProduct("Codex Stats")]
+[assembly: System.Reflection.AssemblyVersion("0.1.0.0")]
+
+namespace CodexStats.Desktop
+{
+    internal static class Program
+    {
+        public static readonly string BaseDirectory = AppDomain.CurrentDomain.BaseDirectory;
+        [STAThread]
+        private static int Main(string[] args)
+        {
+            bool check = args.Contains("--check-environment"), selfTest = args.Contains("--self-test");
+            int fixture = Array.IndexOf(args, "--job-fixture");
+            if (check || selfTest || fixture >= 0)
+            {
+                // A GUI-subsystem executable has no console code page. Its inherited
+                // redirected stdout still works when used as a stream directly.
+                System.IO.StreamWriter stdout = new System.IO.StreamWriter(Console.OpenStandardOutput(), new System.Text.UTF8Encoding(false));
+                stdout.AutoFlush = true; Console.SetOut(stdout);
+            }
+            try
+            {
+                if (selfTest) return SelfTest.Run();
+                if (fixture >= 0)
+                {
+                    if (fixture + 1 >= args.Length) throw new ArgumentException("--job-fixture requires a JSON output path.");
+                    return SelfTest.RunFixture(args[fixture + 1]);
+                }
+                string home = Environment.GetEnvironmentVariable("CODEX_STATS_DESKTOP_HOME");
+                if (String.IsNullOrWhiteSpace(home)) home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CodexStats");
+                else if (!Path.IsPathRooted(home)) throw new InvalidOperationException("CODEX_STATS_DESKTOP_HOME должен быть абсолютным путём.");
+                home = Path.GetFullPath(home); Directory.CreateDirectory(home);
+                LauncherLog log = new LauncherLog(home);
+                string identity = WindowsIdentity.GetCurrent().User.Value;
+                string name = "CodexStats-" + RuntimeInstaller.HashText(identity + "\n" + home.ToLowerInvariant()).Substring(0, 24);
+                bool created;
+                using (Mutex mutex = new Mutex(true, "Local\\" + name, out created))
+                {
+                    if (!created && !check) { ActivateExisting(name); return 0; }
+                    try
+                    {
+                        NodeEnvironment node;
+                        using (ProcessJob probe = new ProcessJob()) node = NodeEnvironment.Detect(probe).GetAwaiter().GetResult();
+                        string webview = CheckWebView();
+                        if (check) { Console.WriteLine(Json.Write(new { ok = true, node = node.Version, nodePath = node.Executable, npmPath = node.Npm, abi = node.Abi, webview = webview })); return 0; }
+                        log.Write("environment", "Node " + node.Version + " ABI " + node.Abi + "; WebView2 " + webview);
+                        Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
+                        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+                        using (DesktopContext app = new DesktopContext(home, name, node, log))
+                        {
+                            Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs e) { log.Write("ui-error", e.Exception.ToString()); app.ReportFatal(e.Exception); };
+                            Application.Run(app);
+                        }
+                        return 0;
+                    }
+                    finally { if (created) mutex.ReleaseMutex(); }
+                }
+            }
+            catch (Exception e)
+            {
+                if (check || selfTest || fixture >= 0) Console.WriteLine(Json.Write(new { ok = false, error = e.Message }));
+                else MessageBox.Show(e.Message, "Codex Stats — ошибка запуска", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return 1;
+            }
+        }
+        private static string CheckWebView()
+        {
+            try { return CoreWebView2Environment.GetAvailableBrowserVersionString(); }
+            catch (WebView2RuntimeNotFoundException) { throw new InvalidOperationException("Не найден Microsoft Edge WebView2 Runtime. Установите Evergreen Runtime (x64): https://developer.microsoft.com/microsoft-edge/webview2/ и снова откройте Codex Stats."); }
+        }
+        private static void ActivateExisting(string name)
+        {
+            // The first process might still be checking its environment. A bounded retry
+            // prevents launching another install while its UI and pipe are being created.
+            DateTime until = DateTime.UtcNow.AddSeconds(20);
+            while (DateTime.UtcNow < until)
+            {
+                try { using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", name, PipeDirection.Out)) { pipe.Connect(500); using (StreamWriter writer = new StreamWriter(pipe)) { writer.WriteLine("activate"); writer.Flush(); } } return; }
+                catch (TimeoutException) { } catch (IOException) { Thread.Sleep(150); }
+            }
+            throw new InvalidOperationException("Другой экземпляр Codex Stats ещё запускается. Повторите открытие через несколько секунд.");
+        }
+    }
+
+    internal sealed class DesktopContext : ApplicationContext
+    {
+        private const string LoadingUrl = "https://codex-stats.local/loading.html";
+        private readonly Form form;
+        private readonly WebView2 web;
+        private readonly string home, pipeName;
+        private readonly NodeEnvironment node;
+        private readonly LauncherLog log;
+        private readonly System.Windows.Forms.Timer stageTimer;
+        private readonly object stageLock = new object();
+        private object pendingStage;
+        private string lastStage = "", serverOrigin;
+        private TaskCompletionSource<bool> splashReady;
+        private bool closing, allowClose, shown, runActive, fatal, contextDisposed;
+        private ProcessJob job;
+        private OwnedProcess server;
+        private CancellationTokenSource runCancel;
+        private NamedPipeServerStream pipe;
+        private Task runTask;
+        private System.Threading.Timer shutdownWatchdog;
+        public DesktopContext(string home, string pipeName, NodeEnvironment node, LauncherLog log)
+        {
+            this.home = home; this.pipeName = pipeName; this.node = node; this.log = log;
+            // Keep taskbar participation fixed for the lifetime of this HWND. Changing
+            // ShowInTaskbar after WebView2 initialization recreates the Form handle and
+            // can detach its browser controller. Until loading-ready the Form is hidden
+            // (or fully transparent during the visibility fallback).
+            form = new Form { Text = "Codex Stats", Width = 1180, Height = 820, MinimumSize = new Size(840, 600), BackColor = Color.FromArgb(13, 13, 21), StartPosition = FormStartPosition.CenterScreen, AutoScaleMode = AutoScaleMode.Dpi, ShowInTaskbar = true, Opacity = 0 };
+            try { form.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            RestoreBounds();
+            web = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = form.BackColor };
+            form.Controls.Add(web); MainForm = form;
+            form.FormClosing += async delegate(object sender, FormClosingEventArgs e)
+            {
+                if (allowClose) return;
+                e.Cancel = true;
+                if (!closing) await Shutdown();
+            };
+            form.FormClosed += delegate { log.Write("window-closed", "exiting application message loop"); ExitThread(); };
+            IntPtr created = form.Handle;
+            stageTimer = new System.Windows.Forms.Timer { Interval = 200 };
+            stageTimer.Tick += delegate { FlushStage(); }; stageTimer.Start();
+            ListenForActivation();
+            form.BeginInvoke((Action)(async delegate { await Initialize(); }));
+        }
+        private async Task Initialize()
+        {
+            try
+            {
+                string splash = Path.Combine(Program.BaseDirectory, "splash");
+                if (!File.Exists(Path.Combine(splash, "loading.html"))) throw new InvalidOperationException("Не найден splash/loading.html. Распакуйте полный архив приложения.");
+                Directory.CreateDirectory(Path.Combine(home, "WebView2"));
+                log.Write("webview-environment", "creating private browser profile");
+                CoreWebView2Environment environment = await Tasks.Timeout(CoreWebView2Environment.CreateAsync(null, Path.Combine(home, "WebView2")), TimeSpan.FromSeconds(30), CancellationToken.None, "WebView2 не подготовил профиль за 30 секунд. Проверьте доступ к папке данных.");
+                if (closing) return;
+                log.Write("webview-core", "initializing hidden control");
+                // Hidden controls can delay CoreWebView2 creation. The fallback creates a
+                // transparent window, still invisible until splash signals ready.
+                System.Windows.Forms.Timer visibility = new System.Windows.Forms.Timer { Interval = 1200 };
+                visibility.Tick += delegate { visibility.Stop(); if (!closing && !shown) form.Show(); };
+                visibility.Start();
+                try { await Tasks.Timeout(InitializeCore(environment), TimeSpan.FromSeconds(30), CancellationToken.None, "WebView2 не завершил инициализацию за 30 секунд."); }
+                finally { visibility.Stop(); visibility.Dispose(); }
+                if (closing) return;
+                web.CoreWebView2.SetVirtualHostNameToFolderMapping("codex-stats.local", splash, CoreWebView2HostResourceAccessKind.DenyCors);
+                web.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
+                web.CoreWebView2.Settings.AreDevToolsEnabled = false;
+                web.CoreWebView2.Settings.IsStatusBarEnabled = false;
+                web.CoreWebView2.Settings.IsZoomControlEnabled = true;
+                web.CoreWebView2.WebMessageReceived += MessageReceived;
+                web.CoreWebView2.NewWindowRequested += delegate(object sender, CoreWebView2NewWindowRequestedEventArgs e) { e.Handled = true; OpenExternal(e.Uri); };
+                web.CoreWebView2.NavigationStarting += NavigationStarting;
+                web.CoreWebView2.DownloadStarting += delegate(object sender, CoreWebView2DownloadStartingEventArgs e) { e.Cancel = true; };
+                web.CoreWebView2.PermissionRequested += delegate(object sender, CoreWebView2PermissionRequestedEventArgs e) { e.State = CoreWebView2PermissionState.Deny; };
+                web.CoreWebView2.ProcessFailed += delegate(object sender, CoreWebView2ProcessFailedEventArgs e) { if (!closing) ReportFatal(new InvalidOperationException("Процесс WebView2 завершился: " + e.ProcessFailedKind + ". Закройте приложение и повторите запуск.")); };
+                await LoadSplash();
+                if (closing) return;
+                shown = true; form.Opacity = 1; form.Show(); Activate();
+                log.Write("window-visible", Json.Write(new { handle = form.Handle.ToInt64(), visible = form.Visible, opacity = form.Opacity, showInTaskbar = form.ShowInTaskbar, clientWidth = web.ClientSize.Width, clientHeight = web.ClientSize.Height }));
+                runTask = Run(); await runTask;
+            }
+            catch (Exception e) { if (!closing) ReportFatal(e); }
+        }
+        private async Task<bool> InitializeCore(CoreWebView2Environment environment) { await web.EnsureCoreWebView2Async(environment); return true; }
+        private async Task LoadSplash()
+        {
+            splashReady = new TaskCompletionSource<bool>();
+            web.CoreWebView2.Navigate(LoadingUrl);
+            await Tasks.Timeout(splashReady.Task, TimeSpan.FromSeconds(20), CancellationToken.None, "Загрузочная страница WebView2 не ответила. Проверьте целостность splash/loading.html.");
+            log.Write("splash-ready", "DOM and images ready");
+        }
+        private async Task Run()
+        {
+            if (closing || runActive) return;
+            runActive = true;
+            runCancel = new CancellationTokenSource();
+            CancellationToken cancel = runCancel.Token;
+            job = new ProcessJob();
+            Exception failure = null;
+            try
+            {
+                Stage("prepare", "Подготавливаем Codex Stats", "Локальная статистика Windows и WSL");
+                RuntimeInstaller installer = new RuntimeInstaller(home, Path.Combine(Program.BaseDirectory, "app"), node, job, log, Stage, cancel);
+                string runtime = await installer.Prepare(); cancel.ThrowIfCancellationRequested();
+                Stage("server", "Запускаем локальный сервер", "Статистика остаётся на этом компьютере");
+                string instance = Guid.NewGuid().ToString("D");
+                TaskCompletionSource<Dictionary<string, object>> ready = new TaskCompletionSource<Dictionary<string, object>>();
+                Dictionary<string, string> env = new Dictionary<string, string>();
+                env["CODEX_STATS_DESKTOP"] = "1"; env["CODEX_STATS_INSTANCE"] = instance; env["CODEX_STATS_PORT"] = "0"; env["CODEX_STATS_DATA_DIR"] = home;
+                server = job.Start(node.Executable, new string[] { Path.Combine(runtime, "dist", "server", "main.js") }, runtime, env,
+                    delegate(string line)
+                    {
+                        try
+                        {
+                            Dictionary<string, object> data = Json.Read(line);
+                            if (Json.Text(data, "type") == "ready" && Json.Text(data, "instance") == instance) ready.TrySetResult(data);
+                            else if (Json.Text(data, "type") == "error" && !String.IsNullOrWhiteSpace(Json.Text(data, "message")))
+                            { log.Write("server-startup-error", line); ready.TrySetException(new InvalidOperationException(Json.Text(data, "message"))); }
+                            else log.Write("server", line);
+                        }
+                        catch { log.Write("server", line); }
+                    }, delegate(string line) { log.Write("server-error", line); });
+                OwnedProcess active = server;
+                log.Write("server-start", Json.Write(new { pid = active.Id, instance = instance }));
+                Task<int> lifetime = active.Completion;
+                Task ignoredExitNotification = lifetime.ContinueWith(delegate(Task<int> exited) { ready.TrySetException(new InvalidOperationException("Сервер завершился до готовности. Подробности доступны в журнале.")); }, TaskScheduler.Default);
+                Dictionary<string, object> info = await Tasks.Timeout(ready.Task, TimeSpan.FromSeconds(45), cancel, "Сервер не подтвердил готовность за 45 секунд. Подробности доступны в журнале.");
+                int port, pid;
+                if (!Int32.TryParse(Json.Text(info, "port"), out port) || port < 1 || port > 65535 || !Int32.TryParse(Json.Text(info, "pid"), out pid) || pid != active.Id) throw new InvalidOperationException("Сервер вернул неверные сведения о готовности.");
+                serverOrigin = "http://127.0.0.1:" + port;
+                await CheckHealth(serverOrigin, instance, pid, cancel);
+                Stage("open", "Открываем дэшборд", "Сервер готов, загружаем интерфейс"); FlushStage();
+                TaskCompletionSource<bool> navigation = new TaskCompletionSource<bool>();
+                EventHandler<CoreWebView2NavigationCompletedEventArgs> completed = delegate(object sender, CoreWebView2NavigationCompletedEventArgs e)
+                {
+                    if (!IsServerUrl(web.Source == null ? "" : web.Source.AbsoluteUri)) return;
+                    if (e.IsSuccess) navigation.TrySetResult(true); else navigation.TrySetException(new InvalidOperationException("Не удалось открыть дэшборд: " + e.WebErrorStatus));
+                };
+                web.CoreWebView2.NavigationCompleted += completed;
+                try { web.CoreWebView2.Navigate(serverOrigin + "/"); await Tasks.Timeout(navigation.Task, TimeSpan.FromSeconds(30), cancel, "Дэшборд не загрузился за 30 секунд."); }
+                finally { web.CoreWebView2.NavigationCompleted -= completed; }
+                log.Write("dashboard-ready", serverOrigin);
+                MonitorServer(lifetime, cancel);
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception e)
+            {
+                failure = e;
+            }
+            finally { runActive = false; }
+            if (failure != null && !closing) await ShowError(failure);
+        }
+        private async void MonitorServer(Task<int> lifetime, CancellationToken token)
+        {
+            Exception failure;
+            try { int code = await lifetime; failure = new InvalidOperationException("Локальный сервер завершился с кодом " + code + ". Можно повторить запуск."); }
+            catch (Exception e) { failure = e; }
+            if (!closing && !token.IsCancellationRequested) await ShowError(failure);
+        }
+        private async Task CheckHealth(string origin, string instance, int pid, CancellationToken cancel)
+        {
+            using (HttpClientHandler handler = new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
+            using (HttpClient client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) })
+            using (HttpResponseMessage result = await client.GetAsync(origin + "/api/health", HttpCompletionOption.ResponseHeadersRead, cancel))
+            {
+                result.EnsureSuccessStatusCode();
+                if (result.Content.Headers.ContentLength > 16384) throw new InvalidOperationException("Некорректный ответ проверки сервера.");
+                string text = await Tasks.Timeout(result.Content.ReadAsStringAsync(), TimeSpan.FromSeconds(5), cancel, "Проверка сервера не ответила.");
+                if (text.Length > 16384) throw new InvalidOperationException("Некорректный ответ проверки сервера.");
+                Dictionary<string, object> health = Json.Read(text);
+                if (Json.Text(health, "application") != "codex-stats" || Json.Text(health, "instance") != instance || Json.Text(health, "pid") != pid.ToString()) throw new InvalidOperationException("Проверка принадлежности сервера не пройдена.");
+            }
+        }
+        private async Task ShowError(Exception error)
+        {
+            log.Write("startup-error", error.ToString());
+            if (runCancel != null) runCancel.Cancel();
+            if (job != null) { job.Dispose(); job = null; }
+            if (closing) return;
+            try
+            {
+                if (web.Source == null || !String.Equals(web.Source.AbsoluteUri, LoadingUrl, StringComparison.Ordinal)) await LoadSplash();
+                lock (stageLock) pendingStage = new { type = "error", message = error.Message, details = "Журнал: " + log.PathName };
+                FlushStage();
+            }
+            catch (Exception e) { ReportFatal(e); }
+        }
+        private void Stage(string key, string message, string details)
+        {
+            lock (stageLock)
+            {
+                pendingStage = new { type = "stage", stage = key, message = message, details = details };
+                if (lastStage != key) { lastStage = key; log.Write("stage", key); }
+            }
+        }
+        private void FlushStage()
+        {
+            if (closing || web.CoreWebView2 == null || web.Source == null || web.Source.AbsoluteUri != LoadingUrl) return;
+            object pending;
+            lock (stageLock) { pending = pendingStage; pendingStage = null; }
+            if (pending != null) web.CoreWebView2.PostWebMessageAsJson(Json.Write(pending));
+        }
+        private async void MessageReceived(object sender, CoreWebView2WebMessageReceivedEventArgs e)
+        {
+            if (closing || !String.Equals(e.Source, LoadingUrl, StringComparison.Ordinal)) return;
+            try
+            {
+                Dictionary<string, object> message = Json.Read(e.WebMessageAsJson);
+                string type = Json.Text(message, "type");
+                if (type == "loading-ready") { if (splashReady != null) splashReady.TrySetResult(true); }
+                else if (type == "close") form.Close();
+                else if (type == "logs") { if (File.Exists(log.PathName)) Process.Start(new ProcessStartInfo("notepad.exe", OwnedProcess.Quote(log.PathName)) { UseShellExecute = false }); }
+                else if (type == "retry" && !runActive)
+                {
+                    if (server != null) { server.Dispose(); server = null; }
+                    if (runCancel != null) runCancel.Dispose();
+                    runTask = Run(); await runTask;
+                }
+            }
+            catch (Exception error) { log.Write("bridge-error", error.Message); }
+        }
+        private bool IsServerUrl(string value)
+        {
+            Uri uri; return serverOrigin != null && Uri.TryCreate(value, UriKind.Absolute, out uri) && String.Equals(uri.GetLeftPart(UriPartial.Authority), serverOrigin, StringComparison.OrdinalIgnoreCase);
+        }
+        private void NavigationStarting(object sender, CoreWebView2NavigationStartingEventArgs e)
+        {
+            if (e.Uri == LoadingUrl || IsServerUrl(e.Uri) || e.Uri == "about:blank") return;
+            e.Cancel = true; OpenExternal(e.Uri);
+        }
+        private static void OpenExternal(string value)
+        {
+            Uri uri;
+            if (!Uri.TryCreate(value, UriKind.Absolute, out uri) || (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp)) return;
+            try { Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true }); } catch (Exception) { }
+        }
+        private async Task Shutdown()
+        {
+            closing = true;
+            shutdownWatchdog = new System.Threading.Timer(delegate
+            {
+                // Last-resort protection against a blocked native WebView2 Dispose.
+                // The OS also closes the non-inheritable job handle on forced exit.
+                log.Write("shutdown-watchdog", "native cleanup exceeded 12 seconds; terminating the launcher");
+                Native.TerminateProcess(Native.GetCurrentProcess(), 0);
+            }, null, 12000, System.Threading.Timeout.Infinite);
+            try
+            {
+                SaveBounds(); stageTimer.Stop();
+                if (pipe != null) pipe.Dispose();
+                if (runCancel != null) runCancel.Cancel();
+                if (server != null)
+                {
+                    server.Send("{\"type\":\"shutdown\"}");
+                    try { await Tasks.Timeout(server.Completion, TimeSpan.FromSeconds(3), CancellationToken.None, "shutdown"); } catch { }
+                }
+                if (job != null) { job.Dispose(); job = null; }
+                log.Write("shutdown", "owned job closed");
+                if (runTask != null) { try { await Tasks.Timeout(Complete(runTask), TimeSpan.FromSeconds(3), CancellationToken.None, "shutdown"); } catch { } }
+            }
+            catch (Exception e) { log.Write("shutdown-error", e.ToString()); }
+            finally
+            {
+                // No cleanup error may leave the first FormClosing permanently
+                // cancelled. In particular a broken stdin pipe is routine on exit.
+                try { if (job != null) { job.Dispose(); job = null; } } catch (Exception e) { log.Write("job-dispose-error", e.Message); }
+                log.Write("shutdown", "disposing process pipes");
+                try { if (server != null) { server.Dispose(); server = null; } } catch (Exception e) { log.Write("pipe-dispose-error", e.Message); }
+                allowClose = true; log.Write("shutdown", "closing the window");
+                try { form.Close(); } catch (Exception e) { log.Write("window-close-error", e.ToString()); ExitThread(); }
+            }
+        }
+        private static async Task<bool> Complete(Task task) { await task; return true; }
+        public void ReportFatal(Exception error)
+        {
+            if (closing || fatal) return; fatal = true;
+            log.Write("fatal", error.ToString());
+            MessageBox.Show(form, error.Message + "\n\nЖурнал: " + log.PathName, "Codex Stats — ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            form.Close();
+        }
+        private void ListenForActivation()
+        {
+            Task.Run(async delegate
+            {
+                while (!closing)
+                {
+                    try
+                    {
+                        PipeSecurity security = new PipeSecurity();
+                        security.SetAccessRuleProtection(true, false);
+                        security.AddAccessRule(new PipeAccessRule(WindowsIdentity.GetCurrent().User, PipeAccessRights.ReadWrite, AccessControlType.Allow));
+                        using (NamedPipeServerStream current = new NamedPipeServerStream(pipeName, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 256, 256, security))
+                        {
+                            pipe = current;
+                            if (closing) break;
+                            await current.WaitForConnectionAsync();
+                            using (StreamReader reader = new StreamReader(current))
+                            {
+                                char[] chars = new char[16];
+                                int count = await Tasks.Timeout(reader.ReadAsync(chars, 0, chars.Length), TimeSpan.FromSeconds(2), CancellationToken.None, "activation");
+                                if (new string(chars, 0, count).Trim() == "activate" && !closing) form.BeginInvoke((Action)Activate);
+                            }
+                        }
+                    }
+                    catch (ObjectDisposedException) { if (closing) break; }
+                    catch (Exception e) { if (!closing) log.Write("activation-error", e.Message); }
+                }
+            });
+        }
+        private void Activate()
+        {
+            if (closing || !shown) return;
+            if (form.WindowState == FormWindowState.Minimized) form.WindowState = FormWindowState.Normal;
+            form.Show(); form.Activate(); Native.SetForegroundWindow(form.Handle);
+        }
+        private void RestoreBounds()
+        {
+            try
+            {
+                Dictionary<string, object> bounds = Json.Read(File.ReadAllText(Path.Combine(home, "window.json")));
+                Rectangle rect = new Rectangle(Convert.ToInt32(bounds["x"]), Convert.ToInt32(bounds["y"]), Convert.ToInt32(bounds["width"]), Convert.ToInt32(bounds["height"]));
+                if (rect.Width >= 840 && rect.Height >= 600 && rect.Width < 16000 && rect.Height < 16000 && Screen.AllScreens.Any(delegate(Screen s) { Rectangle area = Rectangle.Intersect(s.WorkingArea, rect); return area.Width >= 200 && area.Height >= 100; }))
+                { form.StartPosition = FormStartPosition.Manual; form.Bounds = rect; }
+                if (Json.Text(bounds, "maximized") == "True") form.WindowState = FormWindowState.Maximized;
+            }
+            catch (Exception) { }
+        }
+        private void SaveBounds()
+        {
+            try
+            {
+                Rectangle bounds = form.WindowState == FormWindowState.Normal ? form.Bounds : form.RestoreBounds;
+                File.WriteAllText(Path.Combine(home, "window.json"), Json.Write(new { x = bounds.X, y = bounds.Y, width = bounds.Width, height = bounds.Height, maximized = form.WindowState == FormWindowState.Maximized }));
+            }
+            catch (Exception e) { log.Write("bounds-error", e.Message); }
+        }
+        protected override void Dispose(bool disposing)
+        {
+            // ApplicationContext can be disposed by the message-loop teardown and
+            // again by Program's using block. CancellationTokenSource.Cancel after
+            // Dispose throws and would otherwise show an error MessageBox on exit.
+            if (contextDisposed) return;
+            contextDisposed = true;
+            closing = true;
+            if (disposing)
+            {
+                stageTimer.Dispose(); if (pipe != null) pipe.Dispose();
+                if (job != null) { job.Dispose(); job = null; }
+                CancellationTokenSource cancellation = runCancel; runCancel = null;
+                if (cancellation != null)
+                {
+                    try { cancellation.Cancel(); } catch (ObjectDisposedException) { }
+                    cancellation.Dispose();
+                }
+                log.Write("context-dispose", "disposing WebView2");
+                try { web.Dispose(); } catch (Exception e) { log.Write("webview-dispose-error", e.Message); }
+                log.Write("context-dispose", "disposing Form");
+                try { form.Dispose(); } catch (Exception e) { log.Write("form-dispose-error", e.Message); }
+            }
+            base.Dispose(disposing);
+            if (disposing)
+            {
+                log.Write("context-dispose", "complete");
+                if (shutdownWatchdog != null) shutdownWatchdog.Dispose();
+            }
+        }
+    }
+}

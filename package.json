@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=24.0.0 <25"
+    "node": ">=24.0.0"
   },
   "scripts": {
     "build:server": "tsc -p tsconfig.server.json",
@@ -13,17 +13,16 @@
     "start": "node dist/server/main.js",
     "dev": "npm run build:server && concurrently -k \"tsc -p tsconfig.server.json --watch\" \"node --watch dist/server/main.js --dev\" \"vite --host 127.0.0.1\"",
     "test": "vitest run",
-    "index": "npm run build:server && node dist/server/index-cli.js"
+    "index": "npm run build:server && node dist/server/index-cli.js",
+    "desktop:build": "powershell.exe -NoProfile -File scripts/build-desktop.ps1",
+    "desktop:package": "powershell.exe -NoProfile -File scripts/package-desktop.ps1"
   },
   "dependencies": {
     "@fastify/static": "^10.1.7",
     "better-sqlite3": "^12.0.0",
     "decimal.js": "^10.0.0",
-    "echarts": "^6.0.0",
     "fastify": "^5.0.0",
-    "luxon": "^3.0.0",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "luxon": "^3.0.0"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.0",
@@ -33,6 +32,9 @@
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^5.0.0",
     "concurrently": "^9.0.0",
+    "echarts": "^6.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
     "typescript": "^5.9.0",
     "vite": "^7.0.0",
     "vitest": "^5.0.5"
