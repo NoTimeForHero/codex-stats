@@ -35,12 +35,50 @@ describe('Codex usage normalization',()=>{
     const h=harness();h.context();h.record('r');h.checkpoint(usage(200,40,100));
     expect([...h.events.values()].map(e=>e.total)).toEqual([120,120]);
   });
+  it('carries modern records across lagging GUI notifications until the counter catches up',()=>{
+    const h=harness();h.context();h.record('r1');h.checkpoint(usage(0,0,0));
+    h.record('r2');h.checkpoint(usage(100,20,50));
+    h.record('r3');h.checkpoint(usage(300,60,150));
+    expect([...h.events.values()].map(e=>e.quality)).toEqual(['record','record','record']);
+    expect([...h.events.values()].reduce((n,e)=>n+e.total!,0)).toBe(360);
+    expect(h.parser.reconciliation()).toBeNull();
+  });
+  it('reconciles a lagging notification against the record boundary it actually observed',()=>{
+    const h=harness();h.context();
+    h.feed('token_usage_record',{response_id:'r1',thread_id:'t',usage:usage(),thread_token_usage:usage()});
+    h.checkpoint(usage(0,0,0));
+    h.feed('token_usage_record',{response_id:'r2',thread_id:'t',usage:usage(),thread_token_usage:usage(200,40,100)});
+    expect(h.parser.reconciliation()).toBe('gui_counter_lag');
+    h.checkpoint(usage(200,40,100));expect(h.events.size).toBe(2);expect(h.parser.reconciliation()).toBeNull();
+  });
+  it('does not label a counter ahead in a conflicting category as GUI lag',()=>{
+    const h=harness();h.context();
+    h.feed('token_usage_record',{response_id:'r1',thread_id:'t',usage:usage(),thread_token_usage:usage()});
+    h.checkpoint(usage(100,21,0));
+    expect(h.issues).toContain('checkpoint_conflict');expect(h.parser.reconciliation()).toBe('reconciliation_mismatch');
+  });
   it('deduplicates inherited legacy turn IDs across forks',()=>{
     const a=harness(),b=harness();a.context('shared');b.parser.state.threadId='fork';b.context('shared');a.checkpoint();b.checkpoint();
     expect([...a.events.keys()]).toEqual([...b.events.keys()]);
   });
   it('uses response ownership instead of the containing fork',()=>{
     const h=harness();h.parser.state.threadId='fork';h.record('r');expect([...h.events.values()][0].threadId).toBe('t');
+  });
+  it('excludes inherited fork counters when the file begins with new fork responses only',()=>{
+    const h=harness();h.feed('session_meta',{id:'t',forked_from_id:'parent'});h.context();
+    h.feed('token_usage_record',{response_id:'new1',thread_id:'t',usage:usage(),thread_token_usage:usage(1100,220,550)});
+    h.feed('event_msg',{type:'token_count',info:{total_token_usage:usage(2100,420,1050),last_token_usage:usage()}});
+    h.feed('token_usage_record',{response_id:'new2',thread_id:'t',usage:usage(),thread_token_usage:usage(1200,240,600)});
+    h.feed('event_msg',{type:'token_count',info:{total_token_usage:usage(2200,440,1100),last_token_usage:usage()}});
+    expect([...h.events.values()].map(e=>e.quality)).toEqual(['record','record']);
+    expect(h.parser.reconciliation()).toBeNull();expect(h.issues).toContain('fork_counter_baseline');
+  });
+  it('keeps the explicitly reported first legacy request while excluding a fork inherited prefix',()=>{
+    const h=harness();h.feed('session_meta',{id:'t',forked_from_id:'parent'});h.context();
+    h.feed('event_msg',{type:'token_count',info:{total_token_usage:usage(1100,220,550),last_token_usage:usage()}});
+    h.feed('event_msg',{type:'token_count',info:{total_token_usage:usage(1200,240,600),last_token_usage:usage()}});
+    expect([...h.events.values()].map(e=>e.total)).toEqual([120,120]);
+    expect(h.parser.reconciliation()).toBeNull();
   });
   it('tracks model changes per request',()=>{
     const h=harness();h.context();h.record('r1');h.context('two','gpt-6-luna');h.record('r2');

@@ -21,7 +21,8 @@ export function readCatalog(root: string): Catalog {
       if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='projects'").get()) for (const r of db.prepare('SELECT id,name FROM projects').all() as any[]) names.set(r.id, r.name);
       const cols = new Set((db.prepare('PRAGMA table_info(threads)').all() as any[]).map(r => r.name));
       const wanted = ['id','title','name','created_at','created_at_ms','updated_at','recency_at','rollout_path','originator','source','thread_source','model_provider','model','project_id','cwd','archived','tokens_used','creator_account_id'];
-      const rows = db.prepare(`SELECT ${wanted.filter(n => cols.has(n)).join(',')} FROM threads ORDER BY created_at ASC`).all() as any[];
+      const created=cols.has('created_at_ms')?'created_at_ms':cols.has('created_at')?'created_at':'id';
+      const rows = db.prepare(`SELECT ${wanted.filter(n => cols.has(n)).join(',')} FROM threads ORDER BY ${created} ASC`).all() as any[];
       const parents = new Map<string,string>();
       if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='thread_spawn_edges'").get()) for (const r of db.prepare('SELECT parent_thread_id,child_thread_id FROM thread_spawn_edges').all() as any[]) parents.set(r.child_thread_id,r.parent_thread_id);
       for (const r of rows) {
@@ -36,7 +37,8 @@ export function readCatalog(root: string): Catalog {
           archived: !!r.archived, dbTokens: r.tokens_used ?? null, account: r.creator_account_id ? hash(r.creator_account_id) : 'local' });
         if (r.rollout_path) result.paths.set(r.id, r.rollout_path);
       }
-    } finally { db.close(); }
+    } catch { result.issues.push('state_schema_unsupported'); }
+    finally { db.close(); }
   } else result.issues.push('state_db_missing');
   const history = findDatabase(root, 'thread_history', 'thread_turns');
   if (history) {
@@ -63,7 +65,9 @@ export function readCatalog(root: string): Catalog {
 }
 export function isDesktop(thread: Thread, all: Map<string,Thread>, seen = new Set<string>()): boolean {
   if (seen.has(thread.id)) return false; seen.add(thread.id);
-  if (thread.originator === 'codex-tui' || thread.source === 'cli') return false;
+  // Spawn lineage identifies the user-facing client; helper processes can carry
+  // a CLI originator even when their parent task was started in Desktop.
   if (thread.parentId && all.has(thread.parentId)) return isDesktop(all.get(thread.parentId)!,all,seen);
+  if (thread.originator === 'codex-tui' || thread.source === 'cli') return false;
   return thread.originator === 'Codex Desktop' || thread.source === 'vscode';
 }

@@ -46,69 +46,110 @@ export async function collect(sourcePath: string, indexDir: string, onProgress: 
   const turns=new Map<string,Turn>((db.prepare('SELECT data FROM turns').all() as any[]).map(r => {const t=JSON.parse(r.data);return [t.id,t];}));
   for (const t of catalog.threads) {
     const old=threads.get(t.id);
-    threads.set(t.id, { ...old, ...t, lastMessageAt: Math.max(old?.lastMessageAt||0,t.lastMessageAt||0)||null, forkedFrom:old?.forkedFrom||null });
+    const parentId=t.parentId||old?.parentId||null;
+    threads.set(t.id, { ...old, ...t,
+      originator:t.originator||old?.originator||null,
+      source:t.source==='unknown' ? old?.source||t.source : t.source,
+      provider:t.provider==='unknown' ? old?.provider||t.provider : t.provider,
+      cwd:t.cwd||old?.cwd||'',
+      projectId:t.projectId==='unknown' ? old?.projectId||t.projectId : t.projectId,
+      project:t.projectId==='unknown' ? old?.project||t.project : t.project,
+      parentId,kind:t.kind==='user' ? old?.kind==='service' ? 'service' : parentId ? 'subagent' : 'user' : t.kind,
+      lastMessageAt: Math.max(old?.lastMessageAt||0,t.lastMessageAt||0)||null, forkedFrom:old?.forkedFrom||null });
   }
   for (const t of catalog.turns.sort((a,b)=>(threads.get(a.threadId)?.createdAt||0)-(threads.get(b.threadId)?.createdAt||0))) turns.set(t.id,mergeTurn(turns.get(t.id),t));
   const candidates=new Map<string,string>();
-  let missing=0;
+  const missingIds=new Set<string>(),discoveryIssues:ImportIssue[]=[];
   for (const [id,raw] of catalog.paths) {
     const resolved=fs.existsSync(raw) ? raw : fs.existsSync(raw+'.zst') ? raw+'.zst' : null;
-    if (resolved) candidates.set(path.resolve(resolved),id); else missing++;
+    if (resolved) candidates.set(path.resolve(resolved),id); else missingIds.add(id);
   }
   for (const dir of ['sessions','archived_sessions']) {
     const folder=path.join(sourcePath,dir);
     if (!fs.existsSync(folder)) continue;
-    for (const entry of fs.readdirSync(folder,{recursive:true,withFileTypes:true})) {
+    let entries:fs.Dirent[];
+    try { entries=fs.readdirSync(folder,{recursive:true,withFileTypes:true}); }
+    catch { discoveryIssues.push({code:'source_folder_read_error',threadId:null,count:1});continue; }
+    for (const entry of entries) {
       if (!entry.isFile() || !/\.jsonl(?:\.zst)?$/.test(entry.name)) continue;
       const full=path.resolve(entry.parentPath,entry.name);
       const id=entry.name.match(/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.jsonl/)?.[1] || `file-${hash(full)}`;
       if (!candidates.has(full)) candidates.set(full,id);
     }
   }
-  const allIssues: ImportIssue[]=catalog.issues.map(code=>({code,threadId:null,count:1}));
+  for (const id of candidates.values()) missingIds.delete(id);
+  const missing=missingIds.size;
+  const allIssues: ImportIssue[]=[...catalog.issues.map(code=>({code,threadId:null,count:1})),...discoveryIssues];
   const fileGet=db.prepare('SELECT * FROM files WHERE path=?');
   const saveFile=db.prepare('INSERT OR REPLACE INTO files VALUES (@path,@size,@mtime,@birth,@head,@offset,@state,@issues)');
   const eventGet=db.prepare('SELECT data FROM events WHERE id=?');
   const eventInsert=db.prepare('INSERT INTO events VALUES (@id,@threadId,@at,@data)');
   const occurrence=db.prepare('INSERT OR IGNORE INTO occurrences VALUES (?,?)');
+  const refreshLegacy=(db.prepare('SELECT path,state FROM files').all() as {path:string;state:string}[])
+    .some(row=>candidates.has(row.path) && JSON.parse(row.state).version!==PARSER_VERSION);
+  const regeneratedLegacy=new Set<string>();
+  const replaceEvent=db.prepare('UPDATE events SET thread_id=@threadId,at=@at,data=@data WHERE id=@id');
   const files=[...candidates].sort((a,b)=>(threads.get(a[1])?.createdAt||0)-(threads.get(b[1])?.createdAt||0));
   let scanned=0,skipped=0,compressed=0,completed=0;
   db.exec('BEGIN IMMEDIATE');
   try {
     for (const [file,id] of files) {
       const thread=threads.get(id)||blankThread(id); threads.set(id,thread);
-      thread.available=true;
-      const stat=fs.statSync(file), old=fileGet.get(file) as StoredFile|undefined;
+      const old=fileGet.get(file) as StoredFile|undefined;
+      let stat:fs.Stats,head:string,sameHead=false;
+      try {
+        stat=fs.statSync(file);
+        const fd=fs.openSync(file,'r'); const buffer=Buffer.alloc(Math.min(1024,stat.size));
+        try { fs.readSync(fd,buffer,0,buffer.length,0); } finally { fs.closeSync(fd); }
+        head=hash(buffer.toString('base64'));
+        sameHead=!!old && hash(buffer.subarray(0,Math.min(1024,old.size)).toString('base64'))===old.head;
+      } catch {
+        allIssues.push({code:'file_read_error',threadId:id,count:1});scanned++;completed++;
+        onProgress({completed,total:files.length,phase:'Импорт журналов'});continue;
+      }
       if (file.endsWith('.zst')) compressed++;
-      const fd=fs.openSync(file,'r'); const buffer=Buffer.alloc(Math.min(1024,stat.size));
-      try { fs.readSync(fd,buffer,0,buffer.length,0); } finally { fs.closeSync(fd); }
-      const head=hash(buffer.toString('base64'));
       if (old && JSON.parse(old.state).version===PARSER_VERSION && old.size===stat.size && old.mtime===stat.mtimeMs && old.head===head) {
+        thread.available=true;
         const state=JSON.parse(old.state) as ParserState;
         const actual=threads.get(state.threadId); if (actual) actual.available=true;
         allIssues.push(...JSON.parse(old.issues)); skipped++; completed++;
         onProgress({completed,total:files.length,phase:'Проверка изменений'}); continue;
       }
-      const canAppend=old && !file.endsWith('.zst') && stat.size>=old.size && stat.birthtimeMs===old.birth && old.head===head && JSON.parse(old.state).version===PARSER_VERSION;
+      const canAppend=old && !file.endsWith('.zst') && stat.size>=old.size &&
+        (stat.size>old.size || stat.mtimeMs===old.mtime) && stat.birthtimeMs===old.birth && sameHead && JSON.parse(old.state).version===PARSER_VERSION;
       const issueMap=new Map<string,ImportIssue>((canAppend ? JSON.parse(old.issues) as ImportIssue[] : []).map(i=>[`${i.code}:${i.threadId}`,i]));
       const issue=(code:string,threadId:string|null)=>{
         const key=`${code}:${threadId}`,old=issueMap.get(key);issueMap.set(key,{code,threadId,count:(old?.count||0)+1});
       };
-      if (old && !canAppend) { db.prepare('DELETE FROM occurrences WHERE file_path=?').run(file); issue('source_replaced',id); }
+      const beforeThreads=new Map(threads),beforeTurns=new Map(turns),beforeLegacy=new Set(regeneratedLegacy);
+      db.exec('SAVEPOINT import_file');
+      if (old && !canAppend) {
+        db.prepare('DELETE FROM occurrences WHERE file_path=?').run(file);
+        const physicallyReplaced=!sameHead || stat.birthtimeMs!==old.birth || stat.size<old.size ||
+          (stat.size===old.size && stat.mtimeMs!==old.mtime) ||
+          (file.endsWith('.zst') && (stat.size!==old.size || stat.mtimeMs!==old.mtime));
+        if (physicallyReplaced) issue('source_replaced',id);
+      }
       const parser=new RolloutParser(thread,{
         event(event:UsageEvent) {
           if (!threads.has(event.threadId)) threads.set(event.threadId,blankThread(event.threadId));
           const prior=eventGet.get(event.id) as {data:string}|undefined;
           if (prior) {
             const oldEvent=JSON.parse(prior.data) as UsageEvent;
-            if (['input','cached','write','output','reasoning','total'].some(k => oldEvent[k as keyof UsageEvent]!==event[k as keyof UsageEvent])) issue('duplicate_conflict',event.threadId);
+            if (refreshLegacy && event.quality==='legacy' && oldEvent.quality==='legacy' && !regeneratedLegacy.has(event.id)) {
+              replaceEvent.run({...event,data:JSON.stringify(event)});regeneratedLegacy.add(event.id);
+            } else if (['input','cached','write','output','reasoning','total'].some(k => oldEvent[k as keyof UsageEvent]!==event[k as keyof UsageEvent])) issue('duplicate_conflict',event.threadId);
           } else eventInsert.run({...event,data:JSON.stringify(event)});
           return occurrence.run(file,event.id).changes>0;
         },
         patch(threadId,patch) {
           const t=threads.get(threadId)||blankThread(threadId);
           const lastMessageAt=Math.max(t.lastMessageAt||0,patch.lastMessageAt||0)||null;
-          threads.set(threadId,{...t,...patch,lastMessageAt,available:true});
+          const project=patch.cwd && t.projectId==='unknown' ? {
+            projectId:`cwd:${patch.cwd.replace(/\\/g,'/').toLowerCase()}`,
+            project:path.win32.basename(patch.cwd.replace(/\/$/,''))||patch.cwd,
+          } : {};
+          threads.set(threadId,{...t,...patch,...project,lastMessageAt,available:true});
         },
         turn(turn) { turns.set(turn.id,mergeTurn(turns.get(turn.id),turn)); }, issue,
       },canAppend ? JSON.parse(old.state) : undefined);
@@ -123,14 +164,35 @@ export async function collect(sourcePath: string, indexDir: string, onProgress: 
         const mismatch=parser.reconciliation();
         // Reconciliation is a current state, not a historical accumulating count.
         issueMap.delete(`reconciliation_mismatch:${parser.state.threadId}`);
+        issueMap.delete(`gui_counter_lag:${parser.state.threadId}`);
         if (mismatch) issue(mismatch,parser.state.threadId);
         if (!parser.state.events) issueMap.set(`no_usage:${parser.state.threadId}`,{code:'no_usage',threadId:parser.state.threadId,count:1});
         else issueMap.delete(`no_usage:${parser.state.threadId}`);
         saveFile.run({path:file,size:stat.size,mtime:stat.mtimeMs,birth:stat.birthtimeMs,head,offset,state:JSON.stringify(parser.state),issues:JSON.stringify([...issueMap.values()])});
-      } catch { issue('file_read_error',id); }
+        const actual=threads.get(parser.state.threadId);if(actual)actual.available=true;
+        db.exec('RELEASE import_file');
+      } catch {
+        db.exec('ROLLBACK TO import_file');db.exec('RELEASE import_file');
+        threads.clear();for(const [key,value] of beforeThreads)threads.set(key,value);
+        turns.clear();for(const [key,value] of beforeTurns)turns.set(key,value);
+        regeneratedLegacy.clear();for(const id of beforeLegacy)regeneratedLegacy.add(id);
+        issueMap.clear();for(const i of old ? JSON.parse(old.issues) as ImportIssue[] : [])issueMap.set(`${i.code}:${i.threadId}`,i);
+        issue('file_read_error',id);
+      }
       allIssues.push(...issueMap.values());scanned++;completed++;
       onProgress({completed,total:files.length,phase:'Импорт журналов'});
     }
+    if (refreshLegacy) {
+      // Derived facts from an older parser are regenerated, not carried forward
+      // after their accessible source has been successfully re-read. Facts with
+      // unavailable sources remain visible, explicitly marked as unverified.
+      db.exec("DELETE FROM events WHERE json_extract(data,'$.quality')='legacy' AND NOT EXISTS (SELECT 1 FROM occurrences WHERE event_id=events.id)");
+    }
+    const unverified=db.prepare(`SELECT DISTINCT e.thread_id FROM events e
+      WHERE json_extract(e.data,'$.quality')='legacy'
+      AND NOT EXISTS (SELECT 1 FROM occurrences o JOIN files f ON f.path=o.file_path
+        WHERE o.event_id=e.id AND json_extract(f.state,'$.version')=?)`).all(PARSER_VERSION) as {thread_id:string}[];
+    for(const row of unverified)allIssues.push({code:'legacy_unverified',threadId:row.thread_id,count:1});
     const saveThread=db.prepare('INSERT OR REPLACE INTO threads VALUES (?,?)');
     for (const t of threads.values()) saveThread.run(t.id,JSON.stringify(t));
     const saveTurn=db.prepare('INSERT OR REPLACE INTO turns VALUES (?,?,?)');
