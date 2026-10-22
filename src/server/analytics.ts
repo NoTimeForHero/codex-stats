@@ -1,0 +1,228 @@
+import { Decimal } from 'decimal.js';
+import { DateTime } from 'luxon';
+import type { Breakdown,Cost,HistoryRow,Overview,Period,SeriesPoint,Settings,Thread,ThreadDetail,Totals,Turn,UsageEvent } from '../shared/types.js';
+import { tokenFields } from '../shared/types.js';
+import prices from './prices.json' with { type: 'json' };
+import { isDesktop } from './source.js';
+
+export { prices };
+// Keep the smallest published per-token rate even when summing near the safe
+// integer token limit. Do not change decimal.js global configuration.
+const Money=Decimal.clone({precision:40});
+export const emptyCost = ():Cost=>({low:'0',high:'0',priced:0,unpriced:0,ranged:0});
+export const emptyTotals = ():Totals=>({input:0,output:0,cached:0,write:0,reasoning:0,total:0,uncached:0,cost:emptyCost(),calls:0,chats:0,incomplete:0,models:[]});
+const resolvedModel=(e:UsageEvent,aliases:Record<string,string>)=>e.model && (Object.hasOwn(aliases,e.model)?aliases[e.model]:e.model);
+const knownToken=(n:number|null):n is number=>n!==null&&Number.isSafeInteger(n)&&n>=0;
+
+export function priceEvent(e:UsageEvent,aliases:Record<string,string>={},forceLong=false):Cost {
+  const result=emptyCost(),model=resolvedModel(e,aliases);
+  const rate=e.provider==='openai' ? prices.models.find(p=>p.id===model) : undefined;
+  const write=e.write ?? (rate?.write30===null ? 0 : null);
+  if (!rate || !knownToken(e.input) || !knownToken(e.output) || !knownToken(e.cached) || !knownToken(write) || e.cached+write>e.input || (write>0 && rate.write30===null)) {
+    result.unpriced=e.total??0;return result;
+  }
+  const long=(forceLong&&rate.longContextScope==='session') || e.input>rate.threshold,inputMultiplier=long?2:1,outputMultiplier=long?1.5:1;
+  const base=new Money(e.input-e.cached-write).mul(rate.input).add(new Money(e.cached).mul(rate.cached)).mul(inputMultiplier).add(new Money(e.output).mul(rate.output).mul(outputMultiplier));
+  result.low=base.add(new Money(write).mul(rate.write30||0).mul(inputMultiplier)).div(1e6).toString();
+  result.high=base.add(new Money(write).mul(rate.write12||0).mul(inputMultiplier)).div(1e6).toString();
+  result.priced=e.total??e.input+e.output;result.ranged=write>0 && rate.write30!==rate.write12 ? result.priced : 0;
+  return result;
+}
+export function mergeTotals(a:Totals,b:Totals):Totals {
+  const t={...a};
+  for (const k of tokenFields) t[k]=a[k]===null||b[k]===null?null:a[k]!+b[k]!;
+  t.uncached=a.uncached===null||b.uncached===null?null:a.uncached+b.uncached;
+  t.cost={low:new Money(a.cost.low).add(b.cost.low).toString(),high:new Money(a.cost.high).add(b.cost.high).toString(),priced:a.cost.priced+b.cost.priced,unpriced:a.cost.unpriced+b.cost.unpriced,ranged:a.cost.ranged+b.cost.ranged};
+  t.calls+=b.calls;t.chats+=b.chats;t.incomplete+=b.incomplete;t.models=[...new Set([...a.models,...b.models])];return t;
+}
+export function periodBounds(period:Period,timezone:string,now=Date.now(),first=now) {
+  const end=DateTime.fromMillis(now,{zone:timezone}),today=end.startOf('day');
+  const start=period==='all'?DateTime.fromMillis(Math.min(first,now),{zone:timezone}):period==='today'?today:today.minus({days:Number(period)-1});
+  return {start:start.toMillis(),end:now,days:Math.max(1,Math.round(today.diff(start.startOf('day'),'days').days)+1)};
+}
+export function turnDuration(turns:Turn[],now=Date.now()) {
+  const intervals:[number,number][]=[],precise:number[]=[];let unknown=0,active=false;
+  // Source schemas can provide the same turn more than once. Prefer a completed,
+  // measured record, and never add duplicate duration-only records twice.
+  const unique=new Map<string,Turn>();
+  const quality=(t:Turn)=>(t.status==='inProgress'?0:4)+(t.duration!==null?2:0)+(t.start!==null&&t.end!==null?1:0);
+  for(const t of turns){const key=JSON.stringify([t.threadId,t.id]),previous=unique.get(key);if(!previous||quality(t)>quality(previous))unique.set(key,t);}
+  for(const t of unique.values()){
+    if(t.status==='inProgress'){active=true;if(t.start!==null)intervals.push([t.start,Math.max(t.start,now)]);else unknown++;}
+    else if(t.start!==null&&(t.duration!==null||t.end!==null)) intervals.push([t.start,t.start+Math.max(0,t.duration??t.end!-t.start)]);
+    else if(t.duration!==null) precise.push(Math.max(0,t.duration));
+    else unknown++;
+  }
+  intervals.sort((a,b)=>a[0]-b[0]);let sum=precise.reduce((a,b)=>a+b,0),start:number|null=null,end=0;
+  for(const [a,b] of intervals){if(start===null){start=a;end=b;}else if(a<=end)end=Math.max(end,b);else{sum+=end-start;start=a;end=b;}}
+  if(start!==null)sum+=end-start;
+  return {duration:intervals.length||precise.length?sum:null,unknownDuration:unknown,active};
+}
+
+export interface Filters { project?:string; model?:string; scope?:'user'|'service'|'all'; archived?:'all'|'yes'|'no'; search?:string; from?:number; to?:number; activityDay?:string }
+interface PreparedEvent { totals:Totals; low:Decimal; high:Decimal; root:string }
+class Aggregate {
+  private totals=emptyTotals();private low=new Money(0);private high=new Money(0);
+  private models=new Set<string>();private chats=new Set<string>();
+  add(e:PreparedEvent){
+    const a=this.totals,b=e.totals;
+    for(const k of tokenFields)a[k]=a[k]===null||b[k]===null?null:a[k]!+b[k]!;
+    a.uncached=a.uncached===null||b.uncached===null?null:a.uncached+b.uncached;
+    a.calls+=b.calls;a.incomplete+=b.incomplete;
+    a.cost.priced+=b.cost.priced;a.cost.unpriced+=b.cost.unpriced;a.cost.ranged+=b.cost.ranged;
+    this.low=this.low.add(e.low);this.high=this.high.add(e.high);
+    this.chats.add(e.root);for(const model of b.models)this.models.add(model);
+  }
+  finish():Totals{return {...this.totals,cost:{...this.totals.cost,low:this.low.toString(),high:this.high.toString()},models:[...this.models],chats:this.chats.size};}
+}
+const modelName=(e:UsageEvent)=>e.model||'Неизвестная модель';
+const lastMessage=(t:Thread)=>t.lastMessageAt??t.catalogAt;
+
+/** One immutable index/settings revision. Recreate after imports or settings changes. */
+export class Analytics {
+  threads:Map<string,Thread>;events:UsageEvent[];turns:Turn[];
+  private eventMap=new Map<string,UsageEvent[]>();private turnMap=new Map<string,Turn[]>();
+  private familyMap=new Map<string,UsageEvent[]>();private members=new Map<string,Thread[]>();
+  private rootMap=new Map<string,string>();private desktopMap=new Map<string,boolean>();private totalsMap=new Map<string,Totals>();
+  private prepared=new WeakMap<UsageEvent,PreparedEvent>();private longSessions=new Set<string>();
+  constructor(threads:Thread[],events:UsageEvent[],turns:Turn[],public settings:Settings){
+    this.threads=new Map(threads.map(t=>[t.id,t]));this.events=[...events].sort((a,b)=>a.at-b.at);this.turns=turns;
+    for(const t of threads){
+      const root=this.root(t.id),list=this.members.get(root)||[];
+      if(this.allowed(t.id,'all')){list.push(t);this.members.set(root,list);}
+    }
+    for(const e of this.events){
+      const list=this.eventMap.get(e.threadId)||[];list.push(e);this.eventMap.set(e.threadId,list);
+      const model=resolvedModel(e,settings.aliases),rate=e.provider==='openai'?prices.models.find(p=>p.id===model):undefined;
+      if(rate?.longContextScope==='session'&&(e.input??0)>rate.threshold)this.longSessions.add(e.threadId);
+      if(this.allowed(e.threadId,'all')){const root=this.root(e.threadId),family=this.familyMap.get(root)||[];family.push(e);this.familyMap.set(root,family);}
+    }
+    for(const t of turns){const list=this.turnMap.get(t.threadId)||[];list.push(t);this.turnMap.set(t.threadId,list);}
+    // Decimal parsing/pricing is once per index revision rather than every chart,
+    // breakdown, history row and polling request.
+    for(const e of events)this.prepare(e);
+  }
+  root(id:string):string {
+    if(this.rootMap.has(id))return this.rootMap.get(id)!;
+    const visited=new Set<string>();let current=id;
+    while(true){
+      if(this.rootMap.has(current)){current=this.rootMap.get(current)!;break;}
+      if(visited.has(current)){current=[...visited].sort()[0];break;}
+      visited.add(current);const t=this.threads.get(current);if(!t?.parentId||t.kind==='service'||!this.threads.has(t.parentId))break;current=t.parentId;
+    }
+    for(const member of visited)this.rootMap.set(member,current);return current;
+  }
+  allowed(id:string,scope:Filters['scope']='user') {
+    const t=this.threads.get(id);if(!t)return false;
+    if(!this.desktopMap.has(id))this.desktopMap.set(id,isDesktop(t,this.threads));
+    if(!this.desktopMap.get(id))return false;
+    const root=this.threads.get(this.root(id))!;
+    return scope==='all'||(scope==='service'?root.kind==='service':root.kind!=='service');
+  }
+  private prepare(e:UsageEvent):PreparedEvent {
+    const previous=this.prepared.get(e);if(previous)return previous;
+    const model=resolvedModel(e,this.settings.aliases),rate=e.provider==='openai'?prices.models.find(p=>p.id===model):undefined;
+    const cost=priceEvent(e,this.settings.aliases,rate?.longContextScope==='session'&&this.longSessions.has(e.threadId));
+    const uncached=e.input===null||e.cached===null||e.write===null||e.cached+e.write>e.input?null:e.input-e.cached-e.write;
+    const totals:Totals={...e,cost,calls:1,chats:0,incomplete:tokenFields.some(k=>e[k]===null)||uncached===null?1:0,uncached,models:[modelName(e)]};
+    const prepared={totals,low:new Money(cost.low),high:new Money(cost.high),root:this.root(e.threadId)};
+    this.prepared.set(e,prepared);return prepared;
+  }
+  summarize(events:UsageEvent[]):Totals {
+    const total=new Aggregate();for(const e of events)total.add(this.prepare(e));return total.finish();
+  }
+  grouped(events:UsageEvent[],group:(e:UsageEvent)=>[string,string]):Breakdown[] {
+    const map=new Map<string,{name:string;total:Aggregate}>();
+    for(const e of events){const[id,name]=group(e);const entry=map.get(id)||{name,total:new Aggregate()};entry.total.add(this.prepare(e));map.set(id,entry);}
+    return [...map].map(([id,v])=>({id,name:v.name,totals:v.total.finish()})).sort((a,b)=>new Decimal(b.totals.cost.low).cmp(a.totals.cost.low)||(b.totals.total??0)-(a.totals.total??0));
+  }
+  private matchEvent(e:UsageEvent,f:Filters) {
+    const root=this.threads.get(this.root(e.threadId));
+    return this.allowed(e.threadId,f.scope)&&(!f.model||e.model===f.model)&&(!f.project||root?.projectId===f.project)&&
+      (f.archived!=='yes'||!!root?.archived)&&(f.archived!=='no'||!root?.archived);
+  }
+  overview(period:Period,f:Filters={},now=Date.now()):Overview {
+    const eligible=this.events.filter(e=>this.matchEvent(e,f));
+    const bounds=periodBounds(period,this.settings.timezone,now,eligible[0]?.at??now);
+    const events=eligible.filter(e=>e.at>=bounds.start&&e.at<=bounds.end);
+    const bucket=period==='today'?'hour':bounds.days>730?'month':bounds.days>120?'week':'day';
+    const unit=bucket==='hour'?'hours':bucket==='day'?'days':bucket==='week'?'weeks':'months';
+    const date=(ms:number)=>DateTime.fromMillis(ms,{zone:this.settings.timezone});
+    // Iterate calendar boundaries once, then walk sorted usage. No per-event
+    // timezone conversion is needed, including 23/25-hour DST days.
+    const buckets:{start:number;next:number;key:string;label:string;models:Map<string,Aggregate>}[]=[];
+    for(let d=date(bounds.start).startOf(bucket);d.toMillis()<=bounds.end;d=d.plus({[unit]:1})){
+      buckets.push({start:d.toMillis(),next:d.plus({[unit]:1}).toMillis(),key:d.toISO()!,label:d.toFormat(bucket==='hour'?'HH:mm':bucket==='month'?'LLL yyyy':'dd LLL',{locale:'ru'}),models:new Map()});
+    }
+    const total=new Aggregate(),models=new Map<string,Aggregate>(),projects=new Map<string,{name:string;total:Aggregate}>(),days=new Map<string,Aggregate>();
+    let bucketIndex=0,dayEnd=-Infinity,dayKey='';
+    for(const e of events){
+      const prepared=this.prepare(e),model=modelName(e),root=this.threads.get(prepared.root)!;
+      total.add(prepared);
+      const modelTotal=models.get(model)||new Aggregate();modelTotal.add(prepared);models.set(model,modelTotal);
+      const project=projects.get(root.projectId)||{name:root.project,total:new Aggregate()};project.total.add(prepared);projects.set(root.projectId,project);
+      while(bucketIndex<buckets.length-1&&e.at>=buckets[bucketIndex].next)bucketIndex++;
+      const point=buckets[bucketIndex],pointTotal=point.models.get(model)||new Aggregate();pointTotal.add(prepared);point.models.set(model,pointTotal);
+      if(e.at>=dayEnd){const day=date(e.at).startOf('day');dayEnd=day.plus({days:1}).toMillis();dayKey=day.toISODate()!;}
+      const dayTotal=days.get(dayKey)||new Aggregate();dayTotal.add(prepared);days.set(dayKey,dayTotal);
+    }
+    const ranked=(rows:Breakdown[])=>rows.sort((a,b)=>new Decimal(b.totals.cost.low).cmp(a.totals.cost.low)||(b.totals.total??0)-(a.totals.total??0));
+    const byModel=ranked([...models].map(([id,total])=>({id,name:id,totals:total.finish()})));
+    const byProject=ranked([...projects].map(([id,p])=>({id,name:p.name,totals:p.total.finish()})));
+    const mostExpensive=ranked([...days].map(([id,total])=>({id,name:id,totals:total.finish()})))[0];
+    const series:SeriesPoint[]=buckets.map(b=>({key:b.key,label:b.label,models:Object.fromEntries([...b.models].map(([model,total])=>[model,total.finish()]))}));
+    const roots=[...this.threads.values()].filter(t=>this.root(t.id)===t.id&&this.allowed(t.id,f.scope)&&(!f.project||f.project===t.projectId)&&
+      (f.archived!=='yes'||t.archived)&&(f.archived!=='no'||!t.archived));
+    const missing=roots.flatMap(t=>(this.members.get(t.id)||[]).filter(member=>!this.eventMap.get(member.id)?.length));
+    return {...bounds,bucket,totals:total.finish(),series,byModel,byProject,
+      bestDay:mostExpensive?{day:mostExpensive.name,cost:mostExpensive.totals.cost.low}:null,
+      coverage:{unmatchedTotals:missing.reduce((n,t)=>n+(t.dbTokens??0),0),missingUsage:new Set(missing.map(t=>this.root(t.id))).size,sourceUnknown:roots.filter(t=>!t.originator).length}};
+  }
+  familyEvents(id:string) {return this.root(id)===id?(this.familyMap.get(id)||[]):(this.eventMap.get(id)||[]);}
+  private missingTotals(thread:Thread):Totals {
+    const totals=emptyTotals();for(const k of tokenFields)totals[k]=null;
+    totals.total=thread.dbTokens;totals.uncached=null;totals.incomplete=1;totals.cost.unpriced=thread.dbTokens??0;return totals;
+  }
+  row(id:string,own=false):HistoryRow {
+    const thread=this.threads.get(id)!;const events=own?(this.eventMap.get(id)||[]):this.familyEvents(id);
+    const members=own||this.root(id)!==id?[thread]:(this.members.get(id)||[thread]);
+    const missing=members.filter(t=>!this.eventMap.get(t.id)?.length);
+    const cacheKey=id+(own?':own':'');let totals=this.totalsMap.get(cacheKey);if(!totals){
+      totals=this.summarize(events);for(const member of missing)totals=mergeTotals(totals,this.missingTotals(member));
+      totals.chats=1;this.totalsMap.set(cacheKey,totals);
+    }
+    const children=own?0:Math.max(0,members.length-1);
+    const warnings:string[]=[];
+    if(members.some(t=>!t.available))warnings.push('source_unavailable');if(!thread.originator)warnings.push('origin_unknown');
+    if(!events.length)warnings.push('no_usage');else if(missing.length)warnings.push('partial_usage');
+    if(totals.cost.unpriced)warnings.push('unpriced');if(totals.cost.ranged)warnings.push('cache_range');
+    if(thread.lastMessageAt===null)warnings.push('catalog_date');
+    return {thread,totals,...turnDuration(this.turnMap.get(id)||[]),children,warnings};
+  }
+  history(f:Filters={}):HistoryRow[] {
+    const dayBounds=f.activityDay?DateTime.fromISO(f.activityDay,{zone:this.settings.timezone}).startOf('day'):null;
+    const dayStart=dayBounds?.toMillis(),dayEnd=dayBounds?.plus({days:1}).toMillis();
+    return [...this.threads.values()].filter(t=>this.root(t.id)===t.id&&this.allowed(t.id,f.scope))
+      .filter(t=>(!f.project||t.projectId===f.project)&&(!f.search||t.title.toLocaleLowerCase('ru').includes(f.search.toLocaleLowerCase('ru')))&&
+        (f.archived!=='yes'||t.archived)&&(f.archived!=='no'||!t.archived)&&
+        (f.from===undefined||lastMessage(t)>=f.from)&&(f.to===undefined||lastMessage(t)<=f.to))
+      .filter(t=>!f.model||this.familyEvents(t.id).some(e=>e.model===f.model))
+      .filter(t=>!f.activityDay||this.familyEvents(t.id).some(e=>e.at>=dayStart!&&e.at<dayEnd!&&(!f.model||e.model===f.model)))
+      .sort((a,b)=>lastMessage(b)-lastMessage(a)||a.id.localeCompare(b.id)).map(t=>this.row(t.id));
+  }
+  detail(id:string):ThreadDetail|null {
+    if(!this.threads.has(id)||!this.allowed(id,'all'))return null;
+    const events=this.familyEvents(id),turnEvents=new Map<string,UsageEvent[]>();
+    for(const e of events)if(e.threadId===id&&e.turnId!==null){const list=turnEvents.get(e.turnId)||[];list.push(e);turnEvents.set(e.turnId,list);}
+    return {row:this.row(id),byModel:this.grouped(events,e=>[modelName(e),modelName(e)]),
+      agents:(this.members.get(id)||[]).filter(t=>t.id!==id).map(t=>this.row(t.id,true)),
+      turns:[...(this.turnMap.get(id)||[])].sort((a,b)=>(b.start??0)-(a.start??0)).map(t=>{
+        const usage=turnEvents.get(t.id)||[];return {...t,totals:usage.length?this.summarize(usage):{...this.missingTotals({...this.threads.get(id)!,dbTokens:null}),chats:1}};
+      })};
+  }
+  options(){
+    const threads=[...this.threads.values()].filter(t=>this.allowed(t.id,'all'));
+    return {projects:[...new Map(threads.map(t=>{const root=this.threads.get(this.root(t.id))!;return[root.projectId,{id:root.projectId,name:root.project}];})).values()].sort((a,b)=>a.name.localeCompare(b.name)),
+      models:[...new Set(this.events.filter(e=>this.allowed(e.threadId,'all')).map(e=>e.model).filter((m):m is string=>!!m))].sort()};
+  }
+}

@@ -1,0 +1,148 @@
+import { describe,it,expect } from 'vitest';
+import { Analytics,periodBounds,priceEvent,turnDuration } from '../src/server/analytics.js';
+import { blankThread } from '../src/server/source.js';
+import type { Settings,Turn,UsageEvent } from '../src/shared/types.js';
+
+const settings:Settings={sourcePath:'test',timezone:'Europe/Moscow',aliases:{}};
+const event=(patch:Partial<UsageEvent>={}):UsageEvent=>({id:'r',threadId:'root',turnId:'turn',at:Date.parse('2026-10-21T21:30:00Z'),
+  input:1000000,cached:500000,write:0,output:100000,reasoning:20000,total:1100000,model:'gpt-6.1-sol',provider:'openai',quality:'record',...patch});
+const thread=(id='root')=>({...blankThread(id),originator:'Codex Desktop',source:'vscode',available:true});
+describe('API estimates',()=>{
+  it('applies long-context prices to the whole individual request',()=>{
+    const cost=priceEvent(event());expect(cost.low).toBe('3.6');expect(cost.high).toBe('3.6');
+    // (500k * $2 + 500k * $0.1) * 2 + 100k * $10 * 1.5
+  });
+  it('does not apply a long-context multiplier to accumulated chat tokens',()=>{
+    const e=event({input:100000,cached:50000,output:10000,total:110000});
+    expect(priceEvent(e).low).toBe('0.205');
+  });
+  it('replaces ordinary input with cache-write pricing and returns a TTL range',()=>{
+    const cost=priceEvent(event({input:12000,cached:4000,write:7000,output:0,total:12000}));
+    expect(cost.low).toBe('0.0199');expect(cost.high).toBe('0.0374');expect(cost.ranged).toBe(12000);
+  });
+  it('keeps unknown provider, model and missing categories unpriced',()=>{
+    for(const e of [event({provider:'other'}),event({model:'unknown'}),event({cached:null})]){const c=priceEvent(e);expect(c.low).toBe('0');expect(c.unpriced).toBe(1100000);}
+  });
+  it('supports an explicit alias without applying OpenAI prices to other providers',()=>{
+    expect(priceEvent(event({model:'alias'}),{alias:'gpt-6.1-sol'}).priced).toBe(1100000);
+    expect(priceEvent(event({model:'alias',provider:'other'}),{alias:'gpt-6.1-sol'}).unpriced).toBe(1100000);
+  });
+  it('uses the strict input threshold and does not count reasoning a second time',()=>{
+    const e=event({input:272000,cached:0,output:1,reasoning:1,total:272001});
+    expect(priceEvent(e).low).toBe('0.54401');
+    expect(priceEvent({...e,input:272001,total:272002}).low).toBe('1.088019');
+    expect(priceEvent({...e,reasoning:0}).low).toBe('0.54401');
+  });
+  it('does not price impossible input category splits',()=>{
+    for(const e of [event({input:1,cached:2}),event({input:-1}),event({write:NaN})])expect(priceEvent(e).unpriced).toBe(1100000);
+  });
+  it('applies GPT-5.5 long context to its whole session, including aliases, without affecting other models',()=>{
+    const calls=[
+      event({id:'short',model:'alias',input:100,cached:0,output:10,total:110}),
+      event({id:'long',model:'gpt-5.5',input:272001,cached:0,output:0,total:272001}),
+      event({id:'other',input:100,cached:0,output:10,total:110}),
+    ];
+    const a=new Analytics([thread()],calls,[],{...settings,aliases:{alias:'gpt-5.5'}});
+    expect(a.summarize([calls[0]]).cost.low).toBe('0.00145');
+    expect(a.summarize([calls[2]]).cost.low).toBe('0.0003');
+    const external=event({model:'gpt-5.5',provider:'other',input:300000,cached:0,output:0,total:300000});
+    const short={...calls[0],model:'gpt-5.5'};
+    const b=new Analytics([thread()],[external,short],[],settings);
+    expect(b.summarize([short]).cost.low).toBe('0.0008');
+  });
+});
+describe('calendar and execution time',()=>{
+  it('uses local midnight and calendar days',()=>{
+    const now=Date.parse('2026-10-22T12:00:00Z');
+    expect(new Date(periodBounds('today','Europe/Moscow',now).start).toISOString()).toBe('2026-10-21T21:00:00.000Z');
+    expect(periodBounds('7','Europe/Moscow',now).days).toBe(7);
+  });
+  it('handles a DST transition by calendar dates rather than fixed 24h offsets',()=>{
+    const now=Date.parse('2026-11-02T12:00:00Z');
+    const b=periodBounds('7','America/New_York',now);expect(b.days).toBe(7);expect(new Date(b.start).toISOString()).toBe('2026-10-27T04:00:00.000Z');
+  });
+  it('starts all-time at the first available event and counts its partial calendar day',()=>{
+    const first=Date.parse('2026-10-21T12:30:00Z'),now=Date.parse('2026-10-22T12:00:00Z');
+    expect(periodBounds('all','Europe/Moscow',now,first)).toEqual({start:first,end:now,days:2});
+  });
+  it('unions overlapping turns, preserves precise duration and excludes idle gaps',()=>{
+    const t=(id:string,start:number,end:number,duration:number|null=null):Turn=>({id,threadId:'root',start,end,duration,status:'completed'});
+    expect(turnDuration([t('1',1000,3000,2001),t('2',2000,4000),t('3',100000,102000)]).duration).toBe(5000);
+  });
+  it('marks open and unknown turns',()=>{
+    expect(turnDuration([{id:'1',threadId:'root',start:1000,end:null,duration:null,status:'inProgress'}],2000)).toMatchObject({duration:1000,active:true});
+    expect(turnDuration([]).duration).toBeNull();
+  });
+  it('deduplicates duration-only records and does not produce negative duration for clock skew',()=>{
+    const t:Turn={id:'same',threadId:'root',start:null,end:null,duration:1000,status:'completed'};
+    expect(turnDuration([t,{...t}]).duration).toBe(1000);
+    expect(turnDuration([{...t,start:3000,duration:null,status:'inProgress'}],2000).duration).toBe(0);
+  });
+});
+describe('overview and chat history',()=>{
+  it('groups descendants under the root without counting CLI or guardian as user usage',()=>{
+    const child={...thread('child'),parentId:'root',kind:'subagent' as const};
+    const service={...thread('review'),kind:'service' as const};const cli={...thread('cli'),originator:'codex-tui',source:'cli'};
+    const a=new Analytics([thread(),child,service,cli],[event(),event({id:'c',threadId:'child'}),event({id:'s',threadId:'review'}),event({id:'cli',threadId:'cli'})],[],settings);
+    const result=a.overview('today',{},Date.parse('2026-10-22T12:00:00Z'));
+    expect(result.totals.calls).toBe(2);expect(result.totals.chats).toBe(1);expect(a.history()).toHaveLength(1);expect(a.row('root').children).toBe(1);
+    expect(a.history({scope:'service'})).toHaveLength(1);
+  });
+  it('buckets usage by event time and filters history by message time',()=>{
+    const t={...thread(),lastMessageAt:Date.parse('2026-10-20T12:00:00Z')};const a=new Analytics([t],[event()],[],settings);
+    const result=a.overview('today',{},Date.parse('2026-10-22T12:00:00Z'));
+    expect(result.totals.calls).toBe(1);expect(result.series.reduce((n,s)=>n+Object.values(s.models).reduce((n,t)=>n+t.calls,0),0)).toBe(1);
+    expect(a.history({from:Date.parse('2026-10-21T21:00:00Z')})).toHaveLength(0);
+  });
+  it('keeps catalog-only totals out of invented daily data and unknown cost',()=>{
+    const a=new Analytics([{...thread(),dbTokens:123}],[],[],settings);
+    expect(a.row('root').totals.total).toBe(123);expect(a.row('root').warnings).toContain('no_usage');expect(a.overview('all').coverage.unmatchedTotals).toBe(123);
+    expect(a.row('root').totals.input).toBeNull();expect(a.row('root').totals.incomplete).toBe(1);expect(a.overview('all').totals.calls).toBe(0);
+  });
+  it('preserves catalog-only children as unknown categories and unpriced totals in family rows',()=>{
+    const child={...thread('child'),parentId:'root',kind:'subagent' as const,dbTokens:123};
+    const a=new Analytics([thread(),child],[event()],[],settings),row=a.row('root');
+    expect(row.totals.total).toBe(1100123);expect(row.totals.input).toBeNull();expect(row.totals.cost.low).toBe('3.6');
+    expect(row.totals.cost.unpriced).toBe(123);expect(row.warnings).toContain('partial_usage');
+    expect(a.overview('all').coverage).toMatchObject({unmatchedTotals:123,missingUsage:1});
+  });
+  it('inherits GUI provenance for subagents even if they report CLI metadata',()=>{
+    const cli={...thread('cli'),parentId:'root',originator:'codex-tui',source:'cli',kind:'subagent' as const};
+    const a=new Analytics([thread(),cli],[event(),event({id:'cli',threadId:'cli'})],[],settings);
+    expect(a.row('root').totals.calls).toBe(2);expect(a.row('root').children).toBe(1);
+  });
+  it('keeps child token costs while measuring elapsed time only on root turns',()=>{
+    const child={...thread('child'),parentId:'root',kind:'subagent' as const};
+    const turns:Turn[]=[{id:'root-turn',threadId:'root',start:1000,end:3000,duration:2000,status:'completed'},
+      {id:'child-turn',threadId:'child',start:1000,end:3000,duration:2000,status:'completed'}];
+    const a=new Analytics([thread(),child],[event(),event({id:'child',threadId:'child'})],turns,settings);
+    expect(a.row('root').totals.cost.low).toBe('7.2');expect(a.row('root').duration).toBe(2000);expect(a.detail('root')?.agents[0].duration).toBe(2000);
+  });
+  it('preserves unknown categories across all breakdowns and exact decimal sums',()=>{
+    const calls=Array.from({length:100},(_,n)=>event({id:String(n),input:1,cached:0,write:0,output:0,reasoning:0,total:1}));
+    calls.push(event({id:'unknown',input:null,cached:null,output:null,total:null}));
+    const result=new Analytics([thread()],calls,[],settings).overview('today',{},Date.parse('2026-10-22T12:00:00Z'));
+    for(const total of [result.totals,result.byModel[0].totals,result.byProject[0].totals,...result.series.flatMap(s=>Object.values(s.models))]){
+      expect(total.total).toBeNull();expect(total.input).toBeNull();expect(total.cost.low).toBe('0.0002');expect(total.incomplete).toBe(1);
+    }
+  });
+  it('assigns repeated DST hours to separate buckets and excludes future usage',()=>{
+    const calls=[event({id:'first',at:Date.parse('2026-11-01T05:30:00Z')}),event({id:'second',at:Date.parse('2026-11-01T06:30:00Z')}),
+      event({id:'future',at:Date.parse('2026-11-01T13:00:00Z')})];
+    const result=new Analytics([thread()],calls,[],{...settings,timezone:'America/New_York'}).overview('today',{},Date.parse('2026-11-01T12:00:00Z'));
+    const buckets=result.series.filter(s=>Object.keys(s.models).length);
+    expect(result.totals.calls).toBe(2);expect(buckets).toHaveLength(2);expect(buckets.map(s=>s.label)).toEqual(['01:00','01:00']);
+    expect(buckets[0].key).not.toBe(buckets[1].key);
+  });
+  it('matches model and activity day on the same usage event, while row totals remain lifetime',()=>{
+    const calls=[event({id:'yesterday',model:'gpt-6-sol',at:Date.parse('2026-10-20T21:30:00Z')}),event()];
+    const a=new Analytics([{...thread(),title:'ПоИсК',archived:true,projectId:'p',lastMessageAt:1}],calls,[],settings);
+    expect(a.history({activityDay:'2026-10-22',model:'gpt-6-sol'})).toHaveLength(0);
+    const rows=a.history({activityDay:'2026-10-22',model:'gpt-6.1-sol',search:'поиск',project:'p',archived:'yes',from:0,to:1});
+    expect(rows).toHaveLength(1);expect(rows[0].totals.calls).toBe(2);expect(a.history({archived:'no'})).toHaveLength(0);
+  });
+  it('keeps a turn without usage unknown rather than inventing a zero-cost completion',()=>{
+    const a=new Analytics([thread()],[],[{id:'turn',threadId:'root',start:0,end:1,duration:1,status:'completed'}],settings);
+    expect(a.detail('root')?.turns[0].totals.total).toBeNull();expect(a.detail('root')?.turns[0].totals.incomplete).toBe(1);
+  });
+});

@@ -34,7 +34,7 @@ export interface Settings {
 }
 export interface SyncStatus {
   running: boolean; completed: number; total: number; phase: string;
-  lastError: string | null; report: ImportReport | null;
+  lastError: string | null; report: ImportReport | null; dataVersion: string;
 }
 
 export interface Cost { low: string; high: string; unpriced: number; priced: number; ranged: number }

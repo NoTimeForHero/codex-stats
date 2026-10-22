@@ -16,7 +16,11 @@ export function validateSettings(raw: unknown): Settings {
   if (!raw || typeof raw !== 'object') throw new Error('Настройки должны быть объектом');
   const s = raw as Settings;
   if (typeof s.sourcePath !== 'string' || !path.isAbsolute(s.sourcePath) || !fs.statSync(s.sourcePath).isDirectory()) throw new Error('Укажите существующую абсолютную папку Codex');
-  if (!DateTime.now().setZone(s.timezone).isValid) throw new Error('Неизвестный часовой пояс');
+  if (typeof s.timezone !== 'string' || !s.timezone || s.timezone.length > 100 || !DateTime.now().setZone(s.timezone).isValid) throw new Error('Неизвестный часовой пояс');
+  // Luxon also accepts aliases/fixed-offset strings that browser Intl formatters
+  // reject. Both layers must agree before persisting a user-supplied zone.
+  try { new Intl.DateTimeFormat('ru', { timeZone: s.timezone }).format(); }
+  catch { throw new Error('Укажите поддерживаемый часовой пояс IANA'); }
   if (!s.aliases || typeof s.aliases !== 'object' || Array.isArray(s.aliases) || Object.entries(s.aliases).some(([k,v]) => !k || typeof v !== 'string' || !v || k.length > 150 || v.length > 150)) throw new Error('Неверная таблица алиасов');
   return { sourcePath: path.resolve(s.sourcePath), timezone: s.timezone, aliases: { ...s.aliases } };
 }

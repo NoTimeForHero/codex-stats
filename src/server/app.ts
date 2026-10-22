@@ -1,0 +1,73 @@
+import Fastify from 'fastify';
+import fastifyStatic from '@fastify/static';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { DateTime } from 'luxon';
+import type { Period } from '../shared/types.js';
+import { prices,type Filters } from './analytics.js';
+import { validateSettings } from './config.js';
+import { Engine,HttpError } from './engine.js';
+
+export function parseFilters(query:Record<string,unknown>):Filters {
+  const text=(key:string,max=250)=>{
+    const raw=query[key];if(raw===undefined||raw==='')return undefined;
+    if(typeof raw!=='string'||raw.length>max)throw new HttpError(400,'Неверный фильтр');return raw;
+  };
+  const numeric=(key:string)=>{const value=text(key);if(value===undefined)return undefined;const n=Number(value);if(!Number.isSafeInteger(n)||n<0)throw new HttpError(400,'Неверная дата');return n;};
+  const scope=text('scope')||'user',archived=text('archived')||'all',activityDay=text('activityDay');
+  if(!['user','service','all'].includes(scope)||!['all','yes','no'].includes(archived)||(activityDay&&(!/^\d{4}-\d{2}-\d{2}$/.test(activityDay)||DateTime.fromISO(activityDay,{zone:'UTC'}).toISODate()!==activityDay)))throw new HttpError(400,'Неверный фильтр');
+  const from=numeric('from'),to=numeric('to');if(from!==undefined&&to!==undefined&&from>to)throw new HttpError(400,'Начало периода позже окончания');
+  return {project:text('project',600),model:text('model',150),search:text('search',200),scope:scope as Filters['scope'],archived:archived as Filters['archived'],from,to,activityDay};
+}
+export async function createApp(options:{directory?:string;port?:number;dev?:boolean;serveClient?:boolean;autoStart?:boolean}={}){
+  const engine=new Engine(options.directory),port=options.port||3210;
+  const app=Fastify({logger:false,bodyLimit:16000,requestTimeout:10000});
+  app.addHook('onRequest',async(request,reply)=>{
+    const host=request.headers.host;
+    if(!host||!['127.0.0.1','localhost'].some(h=>host===`${h}:${port}`))return reply.code(403).send({error:'Доступ разрешён только с локального адреса приложения.'});
+    const origin=request.headers.origin;
+    const allowed=new Set([`http://127.0.0.1:${port}`,`http://localhost:${port}`]);
+    if(options.dev){allowed.add('http://127.0.0.1:5173');allowed.add('http://localhost:5173');}
+    if((origin&&!allowed.has(origin))||request.headers['sec-fetch-site']==='cross-site')return reply.code(403).send({error:'Запрос с другого сайта запрещён.'});
+    if(!['GET','HEAD','OPTIONS'].includes(request.method)&&!request.headers['content-type']?.startsWith('application/json'))return reply.code(415).send({error:'Для изменения данных требуется JSON.'});
+    reply.header('X-Content-Type-Options','nosniff');reply.header('Referrer-Policy','no-referrer');
+    reply.header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'");
+    if(request.url.startsWith('/api/'))reply.header('Cache-Control','no-store');
+  });
+  app.setErrorHandler((error,_request,reply)=>{
+    const status=error instanceof HttpError?error.statusCode:((error as any).statusCode>=400&&(error as any).statusCode<500?(error as any).statusCode:500);
+    reply.code(status).send({error:error instanceof HttpError?error.message:status<500?'Неверный запрос. Проверьте введённые данные.':'Не удалось обработать запрос. Повторите действие.'});
+  });
+  app.get('/api/status',async()=>engine.status());
+  app.get('/api/config',async()=>({settings:engine.settings,prices,options:engine.analytics.options()}));
+  app.get('/api/overview',async request=>{
+    const q=request.query as Record<string,unknown>,period=q.period||'today';
+    if(typeof period!=='string'||!['today','7','30','all'].includes(period))throw new HttpError(400,'Неизвестный период');
+    return engine.overview(period as Period,parseFilters(q));
+  });
+  app.get('/api/history',async request=>{
+    const q=request.query as Record<string,unknown>;
+    if(q.cursor!==undefined&&(typeof q.cursor!=='string'||q.cursor.length>100))throw new HttpError(400,'Неверный курсор');
+    return engine.history(parseFilters(q),q.cursor as string|undefined);
+  });
+  app.get('/api/thread/:id',async request=>{
+    const id=(request.params as {id:string}).id;
+    const detail=engine.analytics.detail(id);if(!detail)throw new HttpError(404,'Чат не найден в локальной истории.');return detail;
+  });
+  app.post('/api/sync',async()=>({started:engine.sync()}));
+  app.post('/api/rebuild',async()=>({started:engine.rebuild()}));
+  app.post('/api/settings',async request=>{
+    let settings;
+    try{settings=validateSettings(request.body);}catch{throw new HttpError(400,'Проверьте папку источника, часовой пояс и таблицу алиасов.');}
+    if(Object.values(settings.aliases).some(id=>!prices.models.some(m=>m.id===id)))throw new HttpError(400,'Для алиаса выберите модель из таблицы тарифов.');
+    engine.updateSettings(settings);return {settings:engine.settings};
+  });
+  const client=fileURLToPath(new URL('../client/',import.meta.url));
+  if(options.serveClient!==false&&fs.existsSync(client)){
+    await app.register(fastifyStatic,{root:client,list:false,index:['index.html']});
+    app.setNotFoundHandler((request,reply)=>request.url.startsWith('/api/')?reply.code(404).send({error:'Маршрут не найден'}):reply.sendFile('index.html'));
+  }
+  app.addHook('onClose',async()=>engine.close());
+  if(options.autoStart!==false)app.addHook('onReady',async()=>{engine.start();});
+  return {app,engine};
+}
