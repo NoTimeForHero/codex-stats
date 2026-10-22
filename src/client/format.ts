@@ -12,7 +12,9 @@ export function costNote(totals: Totals) {
   if (totals.cost.unpriced || totals.cost.unpricedCalls) {
     if (totals.total === null || !totals.cost.unpriced) return totals.cost.priced ? 'Частичная оценка · есть ответы без тарифа или данных' : 'Недостаточно данных для оценки';
     const total = totals.cost.unpriced + totals.cost.priced;
-    return totals.cost.priced ? `Частичная оценка · без тарифа ${total ? Math.round(totals.cost.unpriced / total * 100) : 0}% токенов` : 'Тариф неизвестен';
+    const percent = total ? totals.cost.unpriced / total * 100 : 0;
+    const share = percent > 0 && percent < 0.1 ? '<0,1' : new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 }).format(percent);
+    return totals.cost.priced ? `Частичная оценка · без тарифа ${share}% токенов` : 'Тариф неизвестен';
   }
   if (totals.cost.ranged) return 'Диапазон: срок записи кэша неизвестен';
   return 'Оценка по тарифам API';

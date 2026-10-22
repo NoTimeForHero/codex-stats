@@ -11,4 +11,8 @@ describe('unknown API estimates in the UI',()=>{
     const t=emptyTotals();t.calls=2;t.total=null;t.cost={...t.cost,low:'1',high:'1',priced:1000,unpricedCalls:1};
     expect(costValue(t.cost,t.calls)).not.toBe('—');expect(costNote(t)).toContain('Частичная оценка');
   });
+  it('does not round a small unpriced share down to zero percent',()=>{
+    const t=emptyTotals();t.calls=2;t.total=1000000;t.cost={...t.cost,priced:999999,unpriced:1,unpricedCalls:1};
+    expect(costNote(t)).toContain('<0,1%');
+  });
 });
