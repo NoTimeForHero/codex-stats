@@ -5,6 +5,7 @@ import type { ImportIssue, ImportReport, Thread, Turn, UsageEvent } from '../sha
 import { openIndex } from './db.js';
 import { PARSER_VERSION, RolloutParser, hash, type ParserState } from './parser.js';
 import { blankThread, readCatalog } from './source.js';
+import { IncompleteZstdError, validateZstdFile, zstdFrames } from './zstd.js';
 
 export interface Progress { completed: number; total: number; phase: string }
 type StoredFile = { path: string; size: number; mtime: number; birth: number; head: string; offset: number; state: string; issues: string };
@@ -16,14 +17,23 @@ export function mergeTurn(old: Turn | undefined, turn: Turn): Turn {
   const end = turn.end ?? old.end;
   return { ...old, start, end, duration: turn.duration ?? old.duration, status: end !== null && turn.status === 'inProgress' ? old.status : turn.status };
 }
+async function* chunks(file:string,start:number,size:number) {
+  const compressed=file.endsWith('.zst');
+  if (compressed) validateZstdFile(file,size);
+  const ranges=compressed ? zstdFrames(file,size) : [{start,end:size}];
+  for (const range of ranges) {
+    const source=fs.createReadStream(file,{start:range.start,end:range.end-1});
+    const stream=compressed ? source.pipe(createZstdDecompress()) : source;
+    if (compressed) source.on('error',error=>stream.destroy(error));
+    try { yield* stream; }
+    finally { source.destroy();stream.destroy(); }
+  }
+}
 async function readLines(file: string, start: number, size: number, onLine: (line: string, position: number) => void, onLarge: () => void) {
   const compressed = file.endsWith('.zst');
-  if (!size || (!compressed && start >= size)) return start;
-  const source = fs.createReadStream(file, compressed ? {} : { start, end: size-1 });
-  const stream = compressed ? source.pipe(createZstdDecompress()) : source;
+  if (!compressed && (!size || start >= size)) return start;
   let pending = Buffer.alloc(0), consumed = compressed ? 0 : start, discarding = false;
-  try {
-    for await (const chunk of stream) {
+    for await (const chunk of chunks(file,start,size)) {
       pending = Buffer.concat([pending, chunk as Buffer]);
       let lf: number;
       while ((lf = pending.indexOf(10)) !== -1) {
@@ -34,7 +44,6 @@ async function readLines(file: string, start: number, size: number, onLine: (lin
     }
     if (compressed && pending.length && !discarding) onLine(pending.toString('utf8'),consumed);
     return compressed ? size : consumed;
-  } finally { source.destroy(); stream.destroy(); }
 }
 
 export async function collect(sourcePath: string, indexDir: string, onProgress: (p: Progress) => void = () => {}): Promise<ImportReport> {
@@ -108,7 +117,8 @@ export async function collect(sourcePath: string, indexDir: string, onProgress: 
         onProgress({completed,total:files.length,phase:'Импорт журналов'});continue;
       }
       if (file.endsWith('.zst')) compressed++;
-      if (old && JSON.parse(old.state).version===PARSER_VERSION && old.size===stat.size && old.mtime===stat.mtimeMs && old.head===head) {
+      if (old && JSON.parse(old.state).version===PARSER_VERSION && (!file.endsWith('.zst') || JSON.parse(old.state).zstdValidated===1) &&
+        old.size===stat.size && old.mtime===stat.mtimeMs && old.head===head) {
         thread.available=true;
         const state=JSON.parse(old.state) as ParserState;
         const actual=threads.get(state.threadId); if (actual) actual.available=true;
@@ -161,6 +171,11 @@ export async function collect(sourcePath: string, indexDir: string, onProgress: 
           try { e=JSON.parse(line); } catch { issue('invalid_json',parser.state.threadId); return; }
           parser.feed(e,pos);
         },()=>issue('line_too_large',parser.state.threadId));
+        if (file.endsWith('.zst')) {
+          const after=fs.statSync(file);
+          if (after.size!==stat.size || after.mtimeMs!==stat.mtimeMs || after.birthtimeMs!==stat.birthtimeMs)
+            throw new Error('Сжатый журнал изменился во время чтения');
+        }
         const mismatch=parser.reconciliation();
         // Reconciliation is a current state, not a historical accumulating count.
         issueMap.delete(`reconciliation_mismatch:${parser.state.threadId}`);
@@ -168,15 +183,17 @@ export async function collect(sourcePath: string, indexDir: string, onProgress: 
         if (mismatch) issue(mismatch,parser.state.threadId);
         if (!parser.state.events) issueMap.set(`no_usage:${parser.state.threadId}`,{code:'no_usage',threadId:parser.state.threadId,count:1});
         else issueMap.delete(`no_usage:${parser.state.threadId}`);
-        saveFile.run({path:file,size:stat.size,mtime:stat.mtimeMs,birth:stat.birthtimeMs,head,offset,state:JSON.stringify(parser.state),issues:JSON.stringify([...issueMap.values()])});
+        saveFile.run({path:file,size:stat.size,mtime:stat.mtimeMs,birth:stat.birthtimeMs,head,offset,
+          state:JSON.stringify({...parser.state,...(file.endsWith('.zst') ? {zstdValidated:1} : {})}),issues:JSON.stringify([...issueMap.values()])});
         const actual=threads.get(parser.state.threadId);if(actual)actual.available=true;
         db.exec('RELEASE import_file');
-      } catch {
+      } catch (error) {
         db.exec('ROLLBACK TO import_file');db.exec('RELEASE import_file');
         threads.clear();for(const [key,value] of beforeThreads)threads.set(key,value);
         turns.clear();for(const [key,value] of beforeTurns)turns.set(key,value);
         regeneratedLegacy.clear();for(const id of beforeLegacy)regeneratedLegacy.add(id);
         issueMap.clear();for(const i of old ? JSON.parse(old.issues) as ImportIssue[] : [])issueMap.set(`${i.code}:${i.threadId}`,i);
+        if (error instanceof IncompleteZstdError) issue('incomplete_zstd',id);
         issue('file_read_error',id);
       }
       allIssues.push(...issueMap.values());scanned++;completed++;

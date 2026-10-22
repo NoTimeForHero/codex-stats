@@ -2,12 +2,13 @@ import { describe,it,expect,vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { zstdCompressSync } from 'node:zlib';
+import { constants, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import { Readable } from 'node:stream';
 import Database from 'better-sqlite3';
 import { collect } from '../src/server/collector.js';
 import { openIndex } from '../src/server/db.js';
 import { blankThread, isDesktop, readCatalog } from '../src/server/source.js';
+import { IncompleteZstdError, validateZstdFile } from '../src/server/zstd.js';
 
 const event=(type:string,payload:any)=>JSON.stringify({type,payload,timestamp:'2026-10-22T12:00:00Z'})+'\n';
 function fixture(){
@@ -113,6 +114,86 @@ describe('streaming local collection',()=>{
       state.version=1;db.prepare('UPDATE files SET state=? WHERE path=?').run(JSON.stringify(state),f.file);db.close();fs.unlinkSync(f.file);
       const report=await collect(f.source,f.index);
       expect(report.events).toBe(1);expect(report.issues.some(i=>i.code==='legacy_unverified')).toBe(true);
+    } finally {f.close();}
+  });
+  it('rejects a truncated ZST before import and recovers when its final bytes arrive',async()=>{
+    const f=fixture();
+    try {
+      const file=f.file+'.zst',compressed=zstdCompressSync(f.content,{params:{[constants.ZSTD_c_checksumFlag]:1}});
+      fs.writeFileSync(file,compressed.subarray(0,-1));
+      const failed=await collect(f.source,f.index);
+      expect(failed.events).toBe(0);expect(failed.issues.some(i=>i.code==='incomplete_zstd')).toBe(true);
+      fs.writeFileSync(file,compressed);
+      const recovered=await collect(f.source,f.index);
+      expect(recovered.events).toBe(1);expect(recovered.issues.some(i=>i.code==='incomplete_zstd')).toBe(false);
+    } finally {f.close();}
+  });
+  it('imports every concatenated ZST frame, joining split JSON lines and skipping metadata frames',async()=>{
+    const f=fixture();
+    try {
+      const split=f.content.indexOf('token_usage_record')+5;
+      const extra=event('token_usage_record',{response_id:'r2',thread_id:'t',usage:{input_tokens:200,output_tokens:30,total_tokens:230}});
+      const skip=Buffer.alloc(11);skip.writeUInt32LE(0x184d2a5f);skip.writeUInt32LE(3,4);skip.write('xyz',8);
+      const file=f.file+'.zst';
+      fs.writeFileSync(file,Buffer.concat([skip,zstdCompressSync(f.content.slice(0,split)),skip,zstdCompressSync(f.content.slice(split)+extra),skip]));
+      const report=await collect(f.source,f.index);expect(report.events).toBe(2);expect(report.issues.some(i=>i.code==='file_read_error')).toBe(false);
+      expect((await collect(f.source,f.index)).scanned).toBe(0);
+    } finally {f.close();}
+  });
+  it('rolls back every frame when a later frame has a bad checksum',async()=>{
+    const f=fixture();
+    try {
+      const bad=zstdCompressSync('\n',{params:{[constants.ZSTD_c_checksumFlag]:1}});bad[bad.length-1]^=1;
+      fs.writeFileSync(f.file+'.zst',Buffer.concat([zstdCompressSync(f.content),bad]));
+      const failed=await collect(f.source,f.index);expect(failed.events).toBe(0);expect(failed.issues.some(i=>i.code==='file_read_error')).toBe(true);
+    } finally {f.close();}
+  });
+});
+
+describe('Zstandard frame completeness',()=>{
+  it('rejects every truncated prefix of a native checksummed frame, including its footer',()=>{
+    const f=fixture(),file=f.file+'.zst',compressed=zstdCompressSync(f.content,{params:{[constants.ZSTD_c_checksumFlag]:1}});
+    try {
+      for(let size=0;size<compressed.length;size++){
+        fs.writeFileSync(file,compressed.subarray(0,size));
+        expect(()=>validateZstdFile(file,size)).toThrow(IncompleteZstdError);
+      }
+      fs.writeFileSync(file,compressed);expect(()=>validateZstdFile(file,compressed.length)).not.toThrow();
+    } finally {f.close();}
+  });
+  it('requires exact EOF after complete and skippable frames',()=>{
+    const f=fixture(),file=f.file+'.zst',frame=zstdCompressSync(f.content);
+    try {
+      const malformed=[Buffer.concat([frame,Buffer.from('junk')]),Buffer.from([0x50,0x2a,0x4d,0x18,3,0,0,0,1,2])];
+      for(const content of malformed){fs.writeFileSync(file,content);expect(()=>validateZstdFile(file,content.length)).toThrow();}
+    } finally {f.close();}
+  });
+  it('recognizes raw, RLE and multiple blocks with and without single-segment headers',()=>{
+    const f=fixture(),file=f.file+'.zst',magic=Buffer.from([0x28,0xb5,0x2f,0xfd]);
+    try {
+      const frames=[
+        {bytes:Buffer.from([0x20,3,25,0,0,97,98,99]),text:'abc'},
+        {bytes:Buffer.from([0x20,3,27,0,0,97]),text:'aaa'},
+        {bytes:Buffer.from([0x20,3,8,0,0,97,17,0,0,98,99]),text:'abc'},
+        {bytes:Buffer.from([0,0,25,0,0,97,98,99]),text:'abc'},
+      ];
+      for(const {bytes,text} of frames){
+        const frame=Buffer.concat([magic,bytes]);expect(zstdDecompressSync(frame).toString()).toBe(text);
+        fs.writeFileSync(file,frame);expect(()=>validateZstdFile(file,frame.length)).not.toThrow();
+      }
+    } finally {f.close();}
+  });
+  it('handles all dictionary-ID and content-size field widths',()=>{
+    const f=fixture(),file=f.file+'.zst',magic=Buffer.from([0x28,0xb5,0x2f,0xfd]);
+    try {
+      for(let dictionaryFlag=0;dictionaryFlag<4;dictionaryFlag++)for(let sizeFlag=0;sizeFlag<4;sizeFlag++){
+        const length=sizeFlag===1 ? 256 : 3,content=Buffer.alloc(length,97),size=Buffer.alloc([1,2,4,8][sizeFlag]);
+        if(sizeFlag===3)size.writeBigUInt64LE(BigInt(length));else size.writeUIntLE(sizeFlag===1 ? length-256 : length,0,size.length);
+        const block=Buffer.alloc(3);block.writeUIntLE((length<<3)|1,0,3);
+        const frame=Buffer.concat([magic,Buffer.from([(sizeFlag<<6)|0x20|dictionaryFlag]),Buffer.alloc([0,1,2,4][dictionaryFlag]),size,block,content]);
+        expect(zstdDecompressSync(frame)).toEqual(content);
+        fs.writeFileSync(file,frame);expect(()=>validateZstdFile(file,frame.length)).not.toThrow();
+      }
     } finally {f.close();}
   });
 });
