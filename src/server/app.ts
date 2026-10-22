@@ -20,10 +20,14 @@ export function parseFilters(query:Record<string,unknown>):Filters {
   const from=numeric('from'),to=numeric('to');if(from!==undefined&&to!==undefined&&from>to)throw new HttpError(400,'Начало периода позже окончания');
   return {project:text('project',600),model:text('model',150),search:text('search',200),scope:scope as Filters['scope'],archived:archived as Filters['archived'],from,to,activityDay};
 }
-export async function createApp(options:{directory?:string;port?:number;dev?:boolean;serveClient?:boolean;autoStart?:boolean}={}){
-  const engine=new Engine(options.directory),port=options.port||3210;
+export async function createApp(options:{directory?:string;port?:number;dev?:boolean;serveClient?:boolean;autoStart?:boolean;instance?:string}={}){
+  const engine=new Engine(options.directory),requestedPort=options.port??3210;
   const app=Fastify({logger:false,bodyLimit:16000,requestTimeout:10000});
   app.addHook('onRequest',async(request,reply)=>{
+    // The desktop launcher asks Windows for an available port. Validate the
+    // actual listener rather than weakening the boundary for port zero.
+    const address=app.server.address();
+    const port=address&&typeof address==='object'?address.port:requestedPort;
     const host=request.headers.host;
     if(!host||!['127.0.0.1','localhost'].some(h=>host===`${h}:${port}`))return reply.code(403).send({error:'Доступ разрешён только с локального адреса приложения.'});
     const origin=request.headers.origin;
@@ -39,6 +43,7 @@ export async function createApp(options:{directory?:string;port?:number;dev?:boo
     const status=error instanceof HttpError?error.statusCode:((error as any).statusCode>=400&&(error as any).statusCode<500?(error as any).statusCode:500);
     reply.code(status).send({error:error instanceof HttpError?error.message:status<500?'Неверный запрос. Проверьте введённые данные.':'Не удалось обработать запрос. Повторите действие.'});
   });
+  app.get('/api/health',async()=>({application:'codex-stats',instance:options.instance??null,pid:process.pid}));
   app.get('/api/status',async()=>engine.status());
   app.get('/api/config',async()=>({settings:engine.settings,prices,options:engine.analytics.options()}));
   app.get('/api/wsl',async()=>{
