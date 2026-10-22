@@ -8,6 +8,11 @@ const event=(patch:Partial<UsageEvent>={}):UsageEvent=>({id:'r',threadId:'root',
   input:1000000,cached:500000,write:0,output:100000,reasoning:20000,total:1100000,model:'gpt-6.1-sol',provider:'openai',quality:'record',...patch});
 const thread=(id='root')=>({...blankThread(id),originator:'Codex Desktop',source:'vscode',available:true});
 describe('API estimates',()=>{
+  it('marks conflicting or unresolved cross-source usage as a partial API estimate',()=>{
+    const a=new Analytics([{...thread(),usageIncomplete:true}],[event()],[],settings),totals=a.history()[0].totals;
+    expect(totals.cost.low).toBe('3.6');expect(totals.cost.unpricedCalls).toBeGreaterThan(0);expect(totals.incomplete).toBeGreaterThan(0);
+    expect(a.history()[0].warnings).toContain('partial_usage');
+  });
   it('applies long-context prices to the whole individual request',()=>{
     const cost=priceEvent(event());expect(cost.low).toBe('3.6');expect(cost.high).toBe('3.6');
     // (500k * $2 + 500k * $0.1) * 2 + 100k * $10 * 1.5

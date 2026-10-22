@@ -7,6 +7,7 @@ import type { Period } from '../shared/types.js';
 import { prices,type Filters } from './analytics.js';
 import { validateSettings } from './config.js';
 import { Engine,HttpError } from './engine.js';
+import { discoverWsl } from './wsl.js';
 
 export function parseFilters(query:Record<string,unknown>):Filters {
   const text=(key:string,max=250)=>{
@@ -40,6 +41,10 @@ export async function createApp(options:{directory?:string;port?:number;dev?:boo
   });
   app.get('/api/status',async()=>engine.status());
   app.get('/api/config',async()=>({settings:engine.settings,prices,options:engine.analytics.options()}));
+  app.get('/api/wsl',async()=>{
+    try{return {distros:await discoverWsl()};}
+    catch{throw new HttpError(503,'Не удалось прочитать список WSL. Проверьте доступность службы WSL.');}
+  });
   app.get('/api/overview',async request=>{
     const q=request.query as Record<string,unknown>,period=q.period||'today';
     if(typeof period!=='string'||!['today','7','30','all'].includes(period))throw new HttpError(400,'Неизвестный период');
@@ -58,7 +63,7 @@ export async function createApp(options:{directory?:string;port?:number;dev?:boo
   app.post('/api/rebuild',async()=>({started:engine.rebuild()}));
   app.post('/api/settings',async request=>{
     let settings;
-    try{settings=validateSettings(request.body);}catch{throw new HttpError(400,'Проверьте папку источника, часовой пояс и таблицу алиасов.');}
+    try{settings=validateSettings(request.body);}catch{throw new HttpError(400,'Проверьте папку источника, настройки WSL, часовой пояс и таблицу алиасов.');}
     if(Object.values(settings.aliases).some(id=>!prices.models.some(m=>m.id===id)))throw new HttpError(400,'Для алиаса выберите модель из таблицы тарифов.');
     engine.updateSettings(settings);return {settings:engine.settings};
   });

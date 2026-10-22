@@ -10,6 +10,7 @@ export interface Config {
   options: { projects: { id: string; name: string }[]; models: string[] };
 }
 export type Status = SyncStatus & { dataVersion: string };
+export interface WslDiscovery { distros: { distro: string; running: boolean }[] }
 export class ApiError extends Error {
   constructor(message: string, public status: number) { super(message); }
 }

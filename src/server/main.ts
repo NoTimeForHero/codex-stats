@@ -6,7 +6,7 @@ const {app}=await createApp({port,dev:process.argv.includes('--dev')});
 try{
   await app.listen({port,host:'127.0.0.1'});
   console.log(`Codex Stats: http://127.0.0.1:${port}`);
-  console.log('Локальная Windows · Ctrl+C для остановки');
+  console.log('Windows + WSL · Ctrl+C для остановки');
 }catch(error){
   console.error((error as any).code==='EADDRINUSE'?`Порт ${port} занят. Закройте другой экземпляр или задайте CODEX_STATS_PORT.`:'Не удалось запустить локальный сервер.');
   await app.close();process.exitCode=1;

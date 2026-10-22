@@ -123,8 +123,10 @@ export class Analytics {
     const previous=this.prepared.get(e);if(previous)return previous;
     const model=resolvedModel(e,this.settings.aliases),rate=e.provider==='openai'?prices.models.find(p=>p.id===model):undefined;
     const cost=priceEvent(e,this.settings.aliases,rate?.longContextScope==='session'&&this.longSessions.has(e.threadId));
+    const sourceIncomplete=!!this.threads.get(e.threadId)?.usageIncomplete;
+    if(sourceIncomplete)cost.unpricedCalls=Math.max(1,cost.unpricedCalls);
     const uncached=e.input===null||e.cached===null||e.write===null||e.cached+e.write>e.input?null:e.input-e.cached-e.write;
-    const totals:Totals={...e,cost,calls:1,chats:0,incomplete:tokenFields.some(k=>e[k]===null)||uncached===null?1:0,uncached,models:[modelName(e)]};
+    const totals:Totals={...e,cost,calls:1,chats:0,incomplete:sourceIncomplete||tokenFields.some(k=>e[k]===null)||uncached===null?1:0,uncached,models:[modelName(e)]};
     const prepared={totals,low:new Money(cost.low),high:new Money(cost.high),root:this.root(e.threadId)};
     this.prepared.set(e,prepared);return prepared;
   }
@@ -194,10 +196,11 @@ export class Analytics {
     const children=own?0:Math.max(0,members.length-1);
     const warnings:string[]=[];
     if(members.some(t=>!t.available))warnings.push('source_unavailable');if(!thread.originator)warnings.push('origin_unknown');
-    if(!events.length)warnings.push('no_usage');else if(missing.length)warnings.push('partial_usage');
+    if(!events.length)warnings.push('no_usage');else if(missing.length||members.some(t=>t.usageIncomplete))warnings.push('partial_usage');
     if(totals.cost.unpriced||totals.cost.unpricedCalls)warnings.push('unpriced');if(totals.cost.ranged)warnings.push('cache_range');
     if(thread.lastMessageAt===null)warnings.push('catalog_date');
-    return {thread,totals,...turnDuration(this.turnMap.get(id)||[]),children,warnings};
+    const origins=[...new Set(members.flatMap(t=>t.origins||[]))];
+    return {thread:origins.length?{...thread,origins}:thread,totals,...turnDuration(this.turnMap.get(id)||[]),children,warnings};
   }
   history(f:Filters={}):HistoryRow[] {
     const dayBounds=f.activityDay?DateTime.fromISO(f.activityDay,{zone:this.settings.timezone}).startOf('day'):null;

@@ -4,7 +4,7 @@ import { createZstdDecompress } from 'node:zlib';
 import type { ImportIssue, ImportReport, Thread, Turn, UsageEvent } from '../shared/types.js';
 import { openIndex } from './db.js';
 import { PARSER_VERSION, RolloutParser, hash, type ParserState } from './parser.js';
-import { blankThread, readCatalog } from './source.js';
+import { blankThread, readCatalog, type Catalog } from './source.js';
 import { IncompleteZstdError, validateZstdFile, zstdFrames } from './zstd.js';
 
 export interface Progress { completed: number; total: number; phase: string }
@@ -46,11 +46,11 @@ async function readLines(file: string, start: number, size: number, onLine: (lin
     return compressed ? size : consumed;
 }
 
-export async function collect(sourcePath: string, indexDir: string, onProgress: (p: Progress) => void = () => {}): Promise<ImportReport> {
+export async function collect(sourcePath: string, indexDir: string, onProgress: (p: Progress) => void = () => {}, suppliedCatalog?: Catalog): Promise<ImportReport> {
   const began=Date.now();
   if (!fs.existsSync(sourcePath)) throw new Error('Папка источника недоступна. Проверьте настройки.');
   onProgress({completed:0,total:0,phase:'Чтение каталога'});
-  const catalog=readCatalog(sourcePath), db=openIndex(indexDir);
+  const catalog=suppliedCatalog ?? readCatalog(sourcePath), db=openIndex(indexDir);
   const threads=new Map<string,Thread>((db.prepare('SELECT data FROM threads').all() as any[]).map(r => {const t=JSON.parse(r.data);return [t.id,{...t,available:false}];}));
   const turns=new Map<string,Turn>((db.prepare('SELECT data FROM turns').all() as any[]).map(r => {const t=JSON.parse(r.data);return [t.id,t];}));
   for (const t of catalog.threads) {
@@ -222,6 +222,7 @@ export async function collect(sourcePath: string, indexDir: string, onProgress: 
       files:files.length,scanned,skipped,compressed,missing,events:stats.n,threads:threads.size,remote:catalog.remote,
       issues:[...grouped.values()],firstEvent:stats.first,lastEvent:stats.last};
     db.prepare("INSERT OR REPLACE INTO meta VALUES ('report',?)").run(JSON.stringify(report));
+    db.prepare("INSERT OR REPLACE INTO meta VALUES ('remote_catalog',?)").run(JSON.stringify(catalog.remoteThreads ?? []));
     db.exec('COMMIT');return report;
   } catch(e) { db.exec('ROLLBACK');throw e; }
   finally { db.close(); }

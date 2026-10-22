@@ -34,3 +34,6 @@ export function Panel({ title, subtitle, actions, children, className = '' }: Pr
 export function TokenTable({ totals }: { totals: Totals }) {
   return <dl className="token-grid">{[['Всего токенов', totals.total], ['Обычный вход', totals.uncached], ['Выход', totals.output], ['Чтение кэша', totals.cached], ['Запись кэша', totals.write], ['Reasoning (в составе выхода)', totals.reasoning]].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{exact(value as number | null)}</dd></div>)}</dl>;
 }
+export function Origins({ origins }: { origins?: string[] }) {
+  return <span className="origin-badges" aria-label="Источники данных">{(origins?.length ? origins : ['Windows']).map(origin => <span className={`origin-badge ${origin.startsWith('WSL') ? 'wsl' : ''}`} key={origin}>{origin}</span>)}</span>;
+}

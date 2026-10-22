@@ -9,6 +9,8 @@ export interface Thread {
   kind: 'user' | 'subagent' | 'service'; parentId: string | null; forkedFrom: string | null;
   provider: string; model: string | null; projectId: string; project: string; cwd: string;
   archived: boolean; dbTokens: number | null; available: boolean; account: string;
+  origins?: string[];
+  usageIncomplete?: boolean;
 }
 
 export interface UsageEvent extends Tokens {
@@ -22,15 +24,24 @@ export interface Turn {
 }
 
 export interface ImportIssue { code: string; threadId: string | null; count: number }
+export interface SourceReport {
+  id: string; kind: 'windows' | 'wsl'; label: string; path: string;
+  available: boolean; error: string | null; files: number; events: number;
+  threads: number; missing: number; completedAt: number | null;
+}
 export interface ImportReport {
   revision: number; completedAt: number; durationMs: number; sourcePath: string;
   files: number; scanned: number; skipped: number; compressed: number; missing: number;
   events: number; threads: number; remote: Record<string, number>;
   issues: ImportIssue[]; firstEvent: number | null; lastEvent: number | null;
+  sources?: SourceReport[];
+  duplicates?: { events: number; threads: number; turns: number; unverified?: number };
 }
 
+export interface WslSource { distro: string; path: string }
 export interface Settings {
   sourcePath: string; timezone: string; aliases: Record<string, string>;
+  wsl?: { enabled: boolean; sources: WslSource[] };
 }
 export interface SyncStatus {
   running: boolean; completed: number; total: number; phase: string;

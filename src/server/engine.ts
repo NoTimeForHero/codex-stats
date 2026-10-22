@@ -1,11 +1,10 @@
-import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { randomUUID } from 'node:crypto';
-import type { HistoryPage,HistoryRow,ImportReport,Overview,Period,Settings,SyncStatus,Thread,Turn,UsageEvent } from '../shared/types.js';
+import type { HistoryPage,HistoryRow,Overview,Period,Settings,SyncStatus } from '../shared/types.js';
 import { Analytics,type Filters } from './analytics.js';
 import { dataDir,loadSettings,saveSettings } from './config.js';
-import { openIndex } from './db.js';
 import { hash } from './parser.js';
+import { clearSources, readSources } from './sources.js';
 
 export class HttpError extends Error {
   constructor(public statusCode:number,message:string){super(message);}
@@ -48,20 +47,11 @@ export class Engine {
     this.analytics=new Analytics([],[],[],this.settings);
     this.reload();
   }
-  indexDir(settings=this.settings){return path.join(this.directory,'sources',hash(settings.sourcePath));}
   private readState(settings:Settings){
-    const db=openIndex(this.indexDir(settings));
-    try{
-      const snapshot=db.transaction(()=>({
-        threads:(db.prepare('SELECT data FROM threads ORDER BY id').all() as {data:string}[]).map(r=>JSON.parse(r.data) as Thread),
-        events:(db.prepare('SELECT data FROM events ORDER BY at,id').all() as {data:string}[]).map(r=>JSON.parse(r.data) as UsageEvent),
-        turns:(db.prepare('SELECT data FROM turns ORDER BY id').all() as {data:string}[]).map(r=>JSON.parse(r.data) as Turn),
-        report:db.prepare("SELECT value FROM meta WHERE key='report'").get() as {value:string}|undefined,
-      }))();
+      const snapshot=readSources(this.directory,settings);
       const version=hash({threads:snapshot.threads,events:snapshot.events,turns:snapshot.turns,settings});
       return {version,analytics:version===this.statusValue.dataVersion?this.analytics:new Analytics(snapshot.threads,snapshot.events,snapshot.turns,settings),
-        report:snapshot.report?JSON.parse(snapshot.report.value) as ImportReport:null};
-    }finally{db.close();}
+        report:snapshot.report};
   }
   private publish(next:ReturnType<Engine['readState']>){
     if(next.version!==this.statusValue.dataVersion)this.overviewCache.clear();
@@ -77,14 +67,14 @@ export class Engine {
   sync():boolean {
     if(this.worker)return false;
     this.statusValue={...this.statusValue,running:true,phase:'Подготовка',completed:0,total:0,lastError:null};
-    const worker=new Worker(new URL('./collector-worker.js',import.meta.url),{workerData:{sourcePath:this.settings.sourcePath,indexDir:this.indexDir()}});
+    const worker=new Worker(new URL('./collector-worker.js',import.meta.url),{workerData:{settings:this.settings,directory:this.directory}});
     this.worker=worker;let done=false;
     worker.on('message',message=>{
       if(message.type==='progress'){
         this.statusValue.completed=message.completed;this.statusValue.total=message.total;this.statusValue.phase=message.phase;
       }else if(message.type==='done'){
         done=true;
-        try{this.reload();this.statusValue.lastError=null;this.statusValue.phase='Данные обновлены';}
+        try{this.reload();this.statusValue.lastError=message.failed?'Некоторые источники недоступны. Сохранённые данные показаны; подробности в диагностике.':message.discoveryError?'Не удалось проверить WSL. Сохранённые источники остаются в статистике.':null;this.statusValue.phase='Данные обновлены';}
         catch{this.statusValue.lastError='Индекс не удалось прочитать. Повторите обновление.';}
       }else if(message.type==='error'){
         done=true;this.statusValue.lastError=message.error;this.statusValue.phase='Ошибка импорта';
@@ -107,9 +97,7 @@ export class Engine {
   }
   rebuild(){
     if(this.worker)throw new HttpError(409,'Дождитесь завершения текущего импорта.');
-    const db=openIndex(this.indexDir());
-    try{db.transaction(()=>{for(const table of ['events','threads','turns','files','occurrences','issues','meta'])db.exec(`DELETE FROM ${table}`);})();}
-    finally{db.close();}
+    clearSources(this.directory,this.settings);
     this.pager.clear();this.reload();return this.sync();
   }
   overview(period:Period,filter:Filters){
