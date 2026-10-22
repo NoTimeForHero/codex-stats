@@ -1,0 +1,61 @@
+export const tokenFields = ['input', 'cached', 'write', 'output', 'reasoning', 'total'] as const;
+export type TokenField = typeof tokenFields[number];
+export type Tokens = Record<TokenField, number | null>;
+export type Period = 'today' | '7' | '30' | 'all';
+
+export interface Thread {
+  id: string; title: string; createdAt: number; catalogAt: number;
+  lastMessageAt: number | null; originator: string | null; source: string;
+  kind: 'user' | 'subagent' | 'service'; parentId: string | null; forkedFrom: string | null;
+  provider: string; model: string | null; projectId: string; project: string; cwd: string;
+  archived: boolean; dbTokens: number | null; available: boolean; account: string;
+}
+
+export interface UsageEvent extends Tokens {
+  id: string; threadId: string; turnId: string | null; at: number;
+  model: string | null; provider: string; quality: 'record' | 'legacy';
+}
+
+export interface Turn {
+  id: string; threadId: string; start: number | null; end: number | null;
+  duration: number | null; status: string;
+}
+
+export interface ImportIssue { code: string; threadId: string | null; count: number }
+export interface ImportReport {
+  revision: number; completedAt: number; durationMs: number; sourcePath: string;
+  files: number; scanned: number; skipped: number; compressed: number; missing: number;
+  events: number; threads: number; remote: Record<string, number>;
+  issues: ImportIssue[]; firstEvent: number | null; lastEvent: number | null;
+}
+
+export interface Settings {
+  sourcePath: string; timezone: string; aliases: Record<string, string>;
+}
+export interface SyncStatus {
+  running: boolean; completed: number; total: number; phase: string;
+  lastError: string | null; report: ImportReport | null;
+}
+
+export interface Cost { low: string; high: string; unpriced: number; priced: number; ranged: number }
+export interface Totals extends Tokens {
+  cost: Cost; calls: number; chats: number; uncached: number | null;
+  incomplete: number; models: string[];
+}
+export interface SeriesPoint { key: string; label: string; models: Record<string, Totals> }
+export interface Breakdown { id: string; name: string; totals: Totals }
+export interface Overview {
+  totals: Totals; series: SeriesPoint[]; byModel: Breakdown[]; byProject: Breakdown[];
+  bucket: 'hour' | 'day' | 'week' | 'month'; start: number; end: number; days: number;
+  bestDay: { day: string; cost: string } | null;
+  coverage: { unmatchedTotals: number; missingUsage: number; sourceUnknown: number };
+}
+export interface HistoryRow {
+  thread: Thread; totals: Totals; duration: number | null; active: boolean;
+  unknownDuration: number; children: number; warnings: string[];
+}
+export interface HistoryPage { items: HistoryRow[]; nextCursor: string | null; total: number; revision: number }
+export interface ThreadDetail {
+  row: HistoryRow; byModel: Breakdown[]; agents: HistoryRow[];
+  turns: (Turn & { totals: Totals })[];
+}
