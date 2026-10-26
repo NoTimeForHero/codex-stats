@@ -8,6 +8,16 @@ const event=(patch:Partial<UsageEvent>={}):UsageEvent=>({id:'r',threadId:'root',
   input:1000000,cached:500000,write:0,output:100000,reasoning:20000,total:1100000,model:'gpt-6.1-sol',provider:'openai',quality:'record',...patch});
 const thread=(id='root')=>({...blankThread(id),originator:'Codex Desktop',source:'vscode',available:true});
 describe('API estimates',()=>{
+  it('prices GPT-6.1 Terra usage, cache writes and long context at its published rates',()=>{
+    const terra={model:'gpt-6.1-terra'};
+    const short=priceEvent(event({...terra,input:100000,cached:50000,output:10000,total:110000}));
+    expect(short.low).toBe('0.1025');expect(short.unpriced).toBe(0);
+    expect(priceEvent(event(terra)).low).toBe('1.8');
+    const write=priceEvent(event({...terra,input:12000,cached:4000,write:7000,output:0,total:12000}));
+    expect(write.low).toBe('0.00995');expect(write.high).toBe('0.0187');
+    const a=new Analytics([thread()],[event({...terra,input:100000,cached:50000,output:10000,total:110000})],[],settings);
+    expect(a.history()[0].totals.cost.low).toBe('0.1025');
+  });
   it('marks conflicting or unresolved cross-source usage as a partial API estimate',()=>{
     const a=new Analytics([{...thread(),usageIncomplete:true}],[event()],[],settings),totals=a.history()[0].totals;
     expect(totals.cost.low).toBe('3.6');expect(totals.cost.unpricedCalls).toBeGreaterThan(0);expect(totals.incomplete).toBeGreaterThan(0);

@@ -81,8 +81,8 @@ describe('Codex usage normalization',()=>{
     expect(h.parser.reconciliation()).toBeNull();
   });
   it('tracks model changes per request',()=>{
-    const h=harness();h.context();h.record('r1');h.context('two','gpt-6-luna');h.record('r2');
-    expect([...h.events.values()].map(e=>e.model)).toEqual(['gpt-6.1-sol','gpt-6-luna']);
+    const h=harness();h.context();h.record('r1');h.context('two','gpt-6-luna');h.record('r2');h.context('three','gpt-6.1-terra');h.record('r3');
+    expect([...h.events.values()].map(e=>e.model)).toEqual(['gpt-6.1-sol','gpt-6-luna','gpt-6.1-terra']);
   });
   it('does not invent a request model from latest catalog model',()=>{
     const h=harness();h.record('r');expect([...h.events.values()][0].model).toBeNull();

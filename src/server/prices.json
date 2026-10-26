@@ -1,14 +1,15 @@
 {
-  "version": "2026-10-22-standard",
+  "version": "2026-10-22-standard-terra-2026-10-26",
   "verifiedAt": "2026-10-22",
   "currency": "USD",
   "scenario": "Standard",
   "source": "https://developers.openai.com/api/docs/pricing",
-  "note": "Вся история пересчитана по этому снимку цен. Инструменты, налоги и региональные надбавки не включены. При неизвестном времени жизни записи кэша показан диапазон 30 минут — 12 часов.",
+  "note": "Вся история пересчитана по этому снимку цен. Тариф GPT-6.1 Terra добавлен по данным OpenAI от 26.10.2026; остальные тарифы сохранены из снимка от 22.10.2026. Инструменты, налоги и региональные надбавки не включены. При неизвестном времени жизни записи кэша показан диапазон 30 минут — 12 часов.",
   "longContextNote": "При входе более 272 000 токенов тариф входа и кэша умножается на 2, выхода — на 1,5. Для GPT-5.5 правило относится ко всем запросам этой модели за сессию; для остальных моделей — к отдельному запросу.",
   "longContextSource": "https://developers.openai.com/api/docs/models/gpt-5.5",
   "models": [
     { "id": "gpt-6.1-sol", "input": 2, "cached": 0.1, "write30": 2.5, "write12": 5, "output": 10, "threshold": 272000, "longContextScope": "request" },
+    { "id": "gpt-6.1-terra", "input": 1, "cached": 0.05, "write30": 1.25, "write12": 2.5, "output": 5, "threshold": 272000, "longContextScope": "request" },
     { "id": "gpt-6-sol", "input": 2, "cached": 0.2, "write30": 2.5, "write12": 5, "output": 10, "threshold": 272000, "longContextScope": "request" },
     { "id": "gpt-6-astra", "input": 10, "cached": 1, "write30": 12.5, "write12": 25, "output": 50, "threshold": 272000, "longContextScope": "request" },
     { "id": "gpt-6-luna", "input": 0.1, "cached": 0.01, "write30": 0.125, "write12": 0.25, "output": 0.5, "threshold": 272000, "longContextScope": "request" },
