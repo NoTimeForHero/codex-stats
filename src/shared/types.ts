@@ -43,6 +43,29 @@ export interface Settings {
   sourcePath: string; timezone: string; aliases: Record<string, string>;
   wsl?: { enabled: boolean; sources: WslSource[] };
 }
+export interface PriceRates {
+  input: number;
+  cached: number | null;
+  write30: number | null;
+  write12: number | null;
+  output: number;
+}
+export interface Price extends PriceRates {
+  id: string;
+  threshold: number | null;
+  longContextScope: 'request' | 'session';
+  longRates?: PriceRates;
+}
+export interface PriceSnapshot {
+  version: string;
+  verifiedAt: string;
+  currency: string;
+  scenario: string;
+  source: string;
+  note: string;
+  models: Price[];
+  liteLlmUpdatedAt?: number;
+}
 export interface SyncStatus {
   running: boolean; completed: number; total: number; phase: string;
   lastError: string | null; report: ImportReport | null; dataVersion: string;

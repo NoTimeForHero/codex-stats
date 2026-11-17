@@ -1,9 +1,10 @@
 import { Worker } from 'node:worker_threads';
 import { randomUUID } from 'node:crypto';
-import type { HistoryPage,HistoryRow,Overview,Period,Settings,SyncStatus } from '../shared/types.js';
+import type { HistoryPage,HistoryRow,Overview,Period,PriceSnapshot,Settings,SyncStatus } from '../shared/types.js';
 import { Analytics,type Filters } from './analytics.js';
 import { dataDir,loadSettings,saveSettings } from './config.js';
 import { hash } from './parser.js';
+import { PriceCatalog } from './pricing.js';
 import { clearSources, readSources } from './sources.js';
 
 export class HttpError extends Error {
@@ -42,24 +43,35 @@ export class Engine {
   private overviewCache=new Map<string,{at:number;value:Overview}>();
   private timer:ReturnType<typeof setInterval>|null=null;
   private seen=Date.now();
+  private readonly priceCatalog:PriceCatalog;
+  private indexVersion='';
   constructor(readonly directory=dataDir()){
     this.settings=loadSettings(directory);
-    this.analytics=new Analytics([],[],[],this.settings);
+    this.priceCatalog=new PriceCatalog(directory);
+    this.analytics=new Analytics([],[],[],this.settings,this.priceCatalog.snapshot);
     this.reload();
   }
   private readState(settings:Settings){
       const snapshot=readSources(this.directory,settings);
       const version=hash({threads:snapshot.threads,events:snapshot.events,turns:snapshot.turns,settings});
-      return {version,analytics:version===this.statusValue.dataVersion?this.analytics:new Analytics(snapshot.threads,snapshot.events,snapshot.turns,settings),
+      return {version,analytics:version===this.indexVersion?this.analytics:new Analytics(snapshot.threads,snapshot.events,snapshot.turns,settings,this.analytics.prices),
         report:snapshot.report};
   }
   private publish(next:ReturnType<Engine['readState']>){
-    if(next.version!==this.statusValue.dataVersion)this.overviewCache.clear();
-    this.analytics=next.analytics;this.statusValue.dataVersion=next.version;this.statusValue.report=next.report;
+    const version=hash([next.version,next.analytics.prices.version]);
+    if(version!==this.statusValue.dataVersion)this.overviewCache.clear();
+    this.indexVersion=next.version;
+    this.analytics=next.analytics;this.statusValue.dataVersion=version;this.statusValue.report=next.report;
+  }
+  private applyPrices(prices:PriceSnapshot){
+    const {threads,events,turns}=this.analytics;
+    const analytics=new Analytics([...threads.values()],events,turns,this.settings,prices);
+    this.publish({version:this.indexVersion,analytics,report:this.statusValue.report});
   }
   reload(){this.publish(this.readState(this.settings));}
   status(){this.seen=Date.now();return structuredClone(this.statusValue);}
   start(){
+    this.priceCatalog.start(prices=>this.applyPrices(prices));
     this.sync();
     this.timer=setInterval(()=>{if(Date.now()-this.seen<60000)this.sync();},15000);
     this.timer.unref();
@@ -109,6 +121,7 @@ export class Engine {
   }
   history(filter:Filters,cursor?:string){return this.pager.page(filter,()=>this.analytics.history(filter),this.statusValue.report?.revision||0,cursor);}
   async close(){
+    this.priceCatalog.close();
     if(this.timer)clearInterval(this.timer);
     const worker=this.worker;this.worker=null;if(worker)await worker.terminate();
   }

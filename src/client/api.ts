@@ -1,12 +1,8 @@
-import type { Settings, SyncStatus } from '../shared/types';
+import type { PriceSnapshot, Settings, SyncStatus } from '../shared/types';
 
-export interface Price {
-  id: string; input: number; cached: number; write30: number | null;
-  write12: number | null; output: number; threshold: number;
-}
 export interface Config {
   settings: Settings;
-  prices: { version: string; verifiedAt: string; currency: string; scenario: string; source: string; note: string; models: Price[] };
+  prices: PriceSnapshot;
   options: { projects: { id: string; name: string }[]; models: string[] };
 }
 export type Status = SyncStatus & { dataVersion: string };

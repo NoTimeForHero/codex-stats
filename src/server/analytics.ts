@@ -1,11 +1,10 @@
 import { Decimal } from 'decimal.js';
 import { DateTime } from 'luxon';
-import type { Breakdown,Cost,HistoryRow,Overview,Period,SeriesPoint,Settings,Thread,ThreadDetail,Totals,Turn,UsageEvent } from '../shared/types.js';
+import type { Breakdown,Cost,HistoryRow,Overview,Period,Price,PriceSnapshot,SeriesPoint,Settings,Thread,ThreadDetail,Totals,Turn,UsageEvent } from '../shared/types.js';
 import { tokenFields } from '../shared/types.js';
-import prices from './prices.json' with { type: 'json' };
+import { bundledPrices } from './pricing.js';
 import { isDesktop } from './source.js';
 
-export { prices };
 // Keep the smallest published per-token rate even when summing near the safe
 // integer token limit. Do not change decimal.js global configuration.
 const Money=Decimal.clone({precision:40});
@@ -13,19 +12,31 @@ export const emptyCost = ():Cost=>({low:'0',high:'0',priced:0,unpriced:0,ranged:
 export const emptyTotals = ():Totals=>({input:0,output:0,cached:0,write:0,reasoning:0,total:0,uncached:0,cost:emptyCost(),calls:0,chats:0,incomplete:0,models:[]});
 const resolvedModel=(e:UsageEvent,aliases:Record<string,string>)=>e.model && (Object.hasOwn(aliases,e.model)?aliases[e.model]:e.model);
 const knownToken=(n:number|null):n is number=>n!==null&&Number.isSafeInteger(n)&&n>=0;
+const indexPrices=(snapshot:PriceSnapshot)=>new Map(snapshot.models.map(rate=>[rate.id,rate]));
+const bundledRates=indexPrices(bundledPrices);
+function eventRate(e:UsageEvent,aliases:Record<string,string>,rates:ReadonlyMap<string,Price>) {
+  const model=resolvedModel(e,aliases);
+  return e.provider==='openai'&&model ? rates.get(model) : undefined;
+}
 
 export function priceEvent(e:UsageEvent,aliases:Record<string,string>={},forceLong=false):Cost {
-  const result=emptyCost(),model=resolvedModel(e,aliases);
-  const rate=e.provider==='openai' ? prices.models.find(p=>p.id===model) : undefined;
+  return calculateCost(e,eventRate(e,aliases,bundledRates),forceLong);
+}
+function calculateCost(e:UsageEvent,rate:Price|undefined,forceLong:boolean):Cost {
+  const result=emptyCost();
   const write=e.write ?? (rate?.write30===null ? 0 : null);
-  if (!rate || !knownToken(e.input) || !knownToken(e.output) || !knownToken(e.cached) || !knownToken(write) || e.cached+write>e.input || (write>0 && rate.write30===null)) {
+  if (!rate || !knownToken(e.input) || !knownToken(e.output) || !knownToken(e.cached) || !knownToken(write) ||
+      e.cached+write>e.input || (e.cached>0 && rate.cached===null) || (write>0 && rate.write30===null)) {
     result.unpriced=e.total??0;result.unpricedCalls=1;return result;
   }
-  const long=(forceLong&&rate.longContextScope==='session') || e.input>rate.threshold,inputMultiplier=long?2:1,outputMultiplier=long?1.5:1;
-  const base=new Money(e.input-e.cached-write).mul(rate.input).add(new Money(e.cached).mul(rate.cached)).mul(inputMultiplier).add(new Money(e.output).mul(rate.output).mul(outputMultiplier));
-  result.low=base.add(new Money(write).mul(rate.write30||0).mul(inputMultiplier)).div(1e6).toString();
-  result.high=base.add(new Money(write).mul(rate.write12||0).mul(inputMultiplier)).div(1e6).toString();
-  result.priced=e.total??e.input+e.output;result.ranged=write>0 && rate.write30!==rate.write12 ? result.priced : 0;
+  const long=rate.threshold!==null && ((forceLong&&rate.longContextScope==='session') || e.input>rate.threshold);
+  const rates=(long ? rate.longRates : undefined) ?? rate;
+  const useBundledMultipliers=long && !rate.longRates;
+  const inputMultiplier=useBundledMultipliers?2:1,outputMultiplier=useBundledMultipliers?1.5:1;
+  const base=new Money(e.input-e.cached-write).mul(rates.input).add(new Money(e.cached).mul(rates.cached??0)).mul(inputMultiplier).add(new Money(e.output).mul(rates.output).mul(outputMultiplier));
+  result.low=base.add(new Money(write).mul(rates.write30??0).mul(inputMultiplier)).div(1e6).toString();
+  result.high=base.add(new Money(write).mul(rates.write12??0).mul(inputMultiplier)).div(1e6).toString();
+  result.priced=e.total??e.input+e.output;result.ranged=write>0 && rates.write30!==rates.write12 ? result.priced : 0;
   return result;
 }
 export function mergeTotals(a:Totals,b:Totals):Totals {
@@ -78,14 +89,16 @@ class Aggregate {
 const modelName=(e:UsageEvent)=>e.model||'Неизвестная модель';
 const lastMessage=(t:Thread)=>t.lastMessageAt??t.catalogAt;
 
-/** One immutable index/settings revision. Recreate after imports or settings changes. */
+/** One immutable revision of the index, settings and prices. */
 export class Analytics {
   threads:Map<string,Thread>;events:UsageEvent[];turns:Turn[];
   private eventMap=new Map<string,UsageEvent[]>();private turnMap=new Map<string,Turn[]>();
   private familyMap=new Map<string,UsageEvent[]>();private members=new Map<string,Thread[]>();
   private rootMap=new Map<string,string>();private desktopMap=new Map<string,boolean>();private totalsMap=new Map<string,Totals>();
   private prepared=new WeakMap<UsageEvent,PreparedEvent>();private longSessions=new Set<string>();
-  constructor(threads:Thread[],events:UsageEvent[],turns:Turn[],public settings:Settings){
+  private readonly rates:ReadonlyMap<string,Price>;
+  constructor(threads:Thread[],events:UsageEvent[],turns:Turn[],public settings:Settings,readonly prices:PriceSnapshot=bundledPrices){
+    this.rates=prices===bundledPrices ? bundledRates : indexPrices(prices);
     this.threads=new Map(threads.map(t=>[t.id,t]));this.events=[...events].sort((a,b)=>a.at-b.at);this.turns=turns;
     for(const t of threads){
       const root=this.root(t.id),list=this.members.get(root)||[];
@@ -93,8 +106,8 @@ export class Analytics {
     }
     for(const e of this.events){
       const list=this.eventMap.get(e.threadId)||[];list.push(e);this.eventMap.set(e.threadId,list);
-      const model=resolvedModel(e,settings.aliases),rate=e.provider==='openai'?prices.models.find(p=>p.id===model):undefined;
-      if(rate?.longContextScope==='session'&&(e.input??0)>rate.threshold)this.longSessions.add(e.threadId);
+      const rate=eventRate(e,settings.aliases,this.rates);
+      if(rate?.longContextScope==='session'&&rate.threshold!==null&&(e.input??0)>rate.threshold)this.longSessions.add(e.threadId);
       if(this.allowed(e.threadId,'all')){const root=this.root(e.threadId),family=this.familyMap.get(root)||[];family.push(e);this.familyMap.set(root,family);}
     }
     for(const t of turns){const list=this.turnMap.get(t.threadId)||[];list.push(t);this.turnMap.set(t.threadId,list);}
@@ -121,8 +134,8 @@ export class Analytics {
   }
   private prepare(e:UsageEvent):PreparedEvent {
     const previous=this.prepared.get(e);if(previous)return previous;
-    const model=resolvedModel(e,this.settings.aliases),rate=e.provider==='openai'?prices.models.find(p=>p.id===model):undefined;
-    const cost=priceEvent(e,this.settings.aliases,rate?.longContextScope==='session'&&this.longSessions.has(e.threadId));
+    const rate=eventRate(e,this.settings.aliases,this.rates);
+    const cost=calculateCost(e,rate,this.longSessions.has(e.threadId));
     const sourceIncomplete=!!this.threads.get(e.threadId)?.usageIncomplete;
     if(sourceIncomplete)cost.unpricedCalls=Math.max(1,cost.unpricedCalls);
     const uncached=e.input===null||e.cached===null||e.write===null||e.cached+e.write>e.input?null:e.input-e.cached-e.write;

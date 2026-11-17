@@ -16,10 +16,10 @@ export function App() {
   const [activityDay, setActivityDay] = useState('');
   const statusRef = useRef<Status | null>(null), lastVersion = useRef('');
   const refreshConfig = useCallback(async () => { const next = await api<Config>('config'); setConfig(next); return next; }, []);
-  const poll = useCallback(async () => {
+  const poll = useCallback(async (initial = false) => {
     const next = await api<Status>('status');
     setStatus(next); statusRef.current = next; setPollError('');
-    if (lastVersion.current && lastVersion.current !== next.dataVersion) await refreshConfig();
+    if (initial || lastVersion.current !== next.dataVersion) await refreshConfig();
     lastVersion.current = next.dataVersion;
     return next;
   }, [refreshConfig]);
@@ -28,8 +28,7 @@ export function App() {
     setError('');
     async function cycle(initial = false) {
       try {
-        if (initial) await refreshConfig();
-        await poll();
+        await poll(initial);
       } catch (e) { if (alive) { if (initial) setError((e as Error).message); else setPollError((e as Error).message); } }
       if (alive) timer = setTimeout(() => void cycle(), statusRef.current?.running ? 2000 : 15000);
     }
