@@ -56,6 +56,7 @@ try {
         ('/win32icon:' + (Join-Path $taskRoot 'desktop\app.ico')),
         ('/win32manifest:' + (Join-Path $taskRoot 'desktop\app.manifest')),
         '/r:System.dll', '/r:System.Core.dll', '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Net.Http.dll', '/r:System.Web.Extensions.dll',
+        '/r:System.IO.Compression.dll', '/r:System.IO.Compression.FileSystem.dll',
         ('/r:' + $taskCore), ('/r:' + $taskForms))
     $taskSources = @(Get-ChildItem -LiteralPath (Join-Path $taskRoot 'desktop') -Filter '*.cs' -File | Select-Object -ExpandProperty FullName)
     if ($taskSources.Count -eq 0) { throw 'Launcher source files were not found.' }

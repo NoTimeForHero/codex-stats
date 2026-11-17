@@ -75,6 +75,7 @@ try {
     $taskManifest = Get-Content -LiteralPath (Join-Path $taskApp 'desktop-manifest.json') -Raw | ConvertFrom-Json
     $taskPackage = Get-Content -LiteralPath (Join-Path $taskApp 'package.json') -Raw | ConvertFrom-Json
     Assert-Condition ($taskManifest.version -eq $taskPackage.version) 'Manifest version differs from package.json.'
+    Assert-Condition ($taskManifest.minLauncherVersion -cmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') 'Manifest must declare a stable minimum launcher version.'
     Assert-Condition ($taskManifest.payloadHash -cmatch '^[a-f0-9]{64}$' -and $taskManifest.lockHash -cmatch '^[a-f0-9]{64}$') 'Manifest hashes must be lowercase SHA256.'
     $taskPayload = Get-RelativeFiles $taskApp
     [string[]]$taskPayloadNames = @($taskPayload.Keys | Where-Object { $_ -ne 'desktop-manifest.json' })
@@ -127,8 +128,8 @@ try {
     Assert-Condition (-not [string]::IsNullOrWhiteSpace($taskEnvironment.webview)) 'WebView2 version is missing.'
     Write-Host ('PASS native environment: Node ' + $taskEnvironment.node + ', ABI ' + $taskEnvironment.abi + ', WebView2 ' + $taskEnvironment.webview)
     $taskSelfTest = Invoke-NativeProbe 'self-test' '--self-test'
-    Assert-Condition ($taskSelfTest.quoting -eq $true -and $taskSelfTest.stdin -eq $true -and $taskSelfTest.descendantCleanup -eq $true) 'Native self-test skipped a required check.'
-    Write-Host 'PASS native self-test: argument quoting, stdin, recursive Job Object cleanup'
+    Assert-Condition ($taskSelfTest.quoting -eq $true -and $taskSelfTest.stdin -eq $true -and $taskSelfTest.descendantCleanup -eq $true -and $taskSelfTest.releaseUpdater -eq $true) 'Native self-test skipped a required check.'
+    Write-Host 'PASS native self-test: argument quoting, stdin, recursive Job Object cleanup, release staging and rollback'
 
     $taskFixturePath = Join-Path $taskOutput 'job-fixture.json'
     # Toolhelp reads ancestry without requiring the WMI/CIM service or elevated

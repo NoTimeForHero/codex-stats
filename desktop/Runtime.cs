@@ -110,13 +110,10 @@ namespace CodexStats.Desktop
         public async Task<string> Prepare()
         {
             stage("check", "Проверяем компоненты приложения", "Node.js " + node.Version + " · Windows x64");
-            Dictionary<string, object> manifest;
-            try { manifest = Json.Read(File.ReadAllText(Path.Combine(package, "desktop-manifest.json"))); }
-            catch (Exception e) { throw new InvalidOperationException("Не найден или повреждён app/desktop-manifest.json. Распакуйте полный архив приложения.", e); }
+            Dictionary<string, object> manifest = ReadManifest(package);
             string hash = Json.Text(manifest, "payloadHash"), lockHash = Json.Text(manifest, "lockHash");
-            if (!Regex.IsMatch(hash, "^[a-f0-9]{64}$") || !Regex.IsMatch(lockHash, "^[a-f0-9]{64}$")) throw new InvalidOperationException("Некорректный манифест приложения. Распакуйте полный архив заново.");
-            files = await Task.Run(delegate { return PayloadFiles(package); }); cancel.ThrowIfCancellationRequested();
-            if (HashList(files) != hash || HashFile(Path.Combine(package, "package-lock.json")) != lockHash) throw new InvalidOperationException("Файлы приложения повреждены или не соответствуют манифесту. Распакуйте полный архив заново.");
+            files = await Task.Run(delegate { return VerifyPackage(package, manifest, cancel); });
+            cancel.ThrowIfCancellationRequested();
             string root = Path.Combine(home, "runtime"); Directory.CreateDirectory(root);
             // The per-home launcher mutex excludes any concurrent installer. A killed
             // prior process cannot hold its npm tree alive because of KILL_ON_JOB_CLOSE.
@@ -218,31 +215,46 @@ namespace CodexStats.Desktop
             using (OwnedProcess child = smokeJob.Start(node.Executable, new string[] { "-e", script }, directory, null, delegate(string line) { log.Write("smoke", line); }, delegate(string line) { log.Write("smoke-error", line); }))
             { return await Tasks.Timeout(child.Completion, TimeSpan.FromSeconds(30), cancel, "Превышено время проверки компонентов.") == 0; }
         }
-        private static List<KeyValuePair<string, string>> PayloadFiles(string directory)
+        public static Dictionary<string, object> ReadManifest(string directory)
         {
+            try
+            {
+                string path = Path.Combine(directory, "desktop-manifest.json");
+                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0 || new FileInfo(path).Length > 16384) throw new IOException("Некорректный файл манифеста.");
+                return Json.Read(File.ReadAllText(path));
+            }
+            catch (Exception e) { throw new InvalidOperationException("Не найден или повреждён app/desktop-manifest.json. Распакуйте полный архив приложения.", e); }
+        }
+        public static List<KeyValuePair<string, string>> VerifyPackage(string directory, Dictionary<string, object> manifest, CancellationToken cancel)
+        {
+            string hash = Json.Text(manifest, "payloadHash"), lockHash = Json.Text(manifest, "lockHash");
+            if (!Regex.IsMatch(hash, "\\A[a-f0-9]{64}\\z") || !Regex.IsMatch(lockHash, "\\A[a-f0-9]{64}\\z")) throw new InvalidOperationException("Некорректный манифест приложения. Распакуйте полный архив заново.");
             List<KeyValuePair<string, string>> result = new List<KeyValuePair<string, string>>();
-            Walk(directory, "", result);
+            Walk(directory, "", result, cancel);
             result.Sort(delegate(KeyValuePair<string, string> a, KeyValuePair<string, string> b) { return StringComparer.Ordinal.Compare(a.Key, b.Key); });
+            if (HashList(result) != hash || HashFile(Path.Combine(directory, "package-lock.json")) != lockHash) throw new InvalidOperationException("Файлы приложения повреждены или не соответствуют манифесту. Распакуйте полный архив заново.");
             return result;
         }
-        private static void Walk(string directory, string prefix, List<KeyValuePair<string, string>> result)
+        private static void Walk(string directory, string prefix, List<KeyValuePair<string, string>> result, CancellationToken cancel)
         {
+            cancel.ThrowIfCancellationRequested();
             if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0) throw new IOException("Папка приложения не должна содержать символические ссылки.");
             foreach (string file in Directory.GetFiles(directory))
             {
+                cancel.ThrowIfCancellationRequested();
                 string name = prefix + Path.GetFileName(file);
                 if (name == "desktop-manifest.json") continue;
                 if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) throw new IOException("Файлы приложения не должны быть символическими ссылками.");
                 result.Add(new KeyValuePair<string, string>(name, HashFile(file)));
             }
-            foreach (string child in Directory.GetDirectories(directory)) Walk(child, prefix + Path.GetFileName(child) + "/", result);
+            foreach (string child in Directory.GetDirectories(directory)) Walk(child, prefix + Path.GetFileName(child) + "/", result, cancel);
         }
         public static string HashFile(string file) { using (SHA256 sha = SHA256.Create()) using (FileStream input = File.OpenRead(file)) return Hex(sha.ComputeHash(input)); }
         public static string HashText(string text) { using (SHA256 sha = SHA256.Create()) return Hex(sha.ComputeHash(Encoding.UTF8.GetBytes(text))); }
         private static string Hex(byte[] bytes) { return BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant(); }
         private static string HashList(List<KeyValuePair<string, string>> files)
         { StringBuilder text = new StringBuilder(); foreach (KeyValuePair<string, string> file in files) text.Append(file.Key).Append('\n').Append(file.Value).Append('\n'); return HashText(text.ToString()); }
-        private static void RemoveOwned(string parent, string target)
+        internal static void RemoveOwned(string parent, string target)
         {
             string prefix = Path.GetFullPath(parent).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
             string full = Path.GetFullPath(target);

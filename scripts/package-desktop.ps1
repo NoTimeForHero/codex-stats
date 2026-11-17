@@ -1,5 +1,9 @@
 [CmdletBinding()]
-param([switch]$SkipBuild)
+param(
+    [switch]$SkipBuild,
+    [ValidatePattern('\A(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})\z')]
+    [string]$MinLauncherVersion = '0.2.0'
+)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -50,8 +54,11 @@ foreach ($taskPath in $taskPaths) {
     [void]$taskHashes.Append($taskPath).Append("`n").Append($taskHash).Append("`n")
 }
 $taskPackageInfo = Get-Content -LiteralPath (Join-Path $taskApp 'package.json') -Raw | ConvertFrom-Json
+$taskPackedLauncher = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $taskDesktop 'CodexStats.exe')).Version
+if ([version]$MinLauncherVersion -gt [version]($taskPackedLauncher.ToString(3))) { throw 'The packaged launcher is older than the payload requires.' }
 $taskManifest = [ordered]@{
     version = $taskPackageInfo.version
+    minLauncherVersion = $MinLauncherVersion
     payloadHash = Get-TextSha256 $taskHashes.ToString()
     lockHash = Get-DesktopFileSha256 (Join-Path $taskApp 'package-lock.json')
 }

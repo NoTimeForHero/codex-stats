@@ -48,7 +48,8 @@ namespace CodexStats.Desktop
                 }
                 finally { job.Dispose(); if (child != null) child.Dispose(); }
             }
-            Console.WriteLine(Json.Write(new { ok = true, node = node.Version, abi = node.Abi, quoting = true, stdin = true, descendantCleanup = true }));
+            UpdateSelfTest.Run();
+            Console.WriteLine(Json.Write(new { ok = true, node = node.Version, abi = node.Abi, quoting = true, stdin = true, descendantCleanup = true, releaseUpdater = true }));
             return 0;
         }
         private static bool Alive(int id)

@@ -7,6 +7,8 @@ import { Overview, type Filters } from './Overview';
 import { Settings } from './Settings';
 import { ErrorBox, Icon, Loading } from './ui';
 
+declare const __APP_VERSION__: string;
+
 export function App() {
   const [view, setView] = useState<'overview' | 'history' | 'settings'>('overview');
   const [config, setConfig] = useState<Config | null>(null), [status, setStatus] = useState<Status | null>(null);
@@ -15,6 +17,12 @@ export function App() {
   const [filters, setFilters] = useState<Filters>({ project: '', model: '', scope: 'user' });
   const [activityDay, setActivityDay] = useState('');
   const statusRef = useRef<Status | null>(null), lastVersion = useRef('');
+  const dashboardReady = config !== null;
+  useEffect(() => {
+    if (!dashboardReady) return;
+    const host = window as Window & { chrome?: { webview?: { postMessage: (message: object) => void } } };
+    host.chrome?.webview?.postMessage({ type: 'dashboard-ready' });
+  }, [dashboardReady]);
   const refreshConfig = useCallback(async () => { const next = await api<Config>('config'); setConfig(next); return next; }, []);
   const poll = useCallback(async (initial = false) => {
     const next = await api<Status>('status');
@@ -65,7 +73,7 @@ export function App() {
           {view === 'settings' && <Settings config={config} status={status} onSaved={saved} onSync={sync} />}
         </>}
       </main>
-      <footer className="app-footer"><div className="footer-status"><span><span className="footer-dot" />Данные остаются на этом компьютере</span><span>{hasWarnings ? <button className="text-button amber" onClick={() => setView('settings')}>Покрытие с предупреждениями</button> : 'Всё время = доступная локальная история'}<span className="dot-separator">·</span>Codex Stats 0.1</span></div><a className="icon-attribution" href="https://icons8.ru/" target="_blank" rel="noreferrer">Иконка приложения — Icons8</a></footer>
+      <footer className="app-footer"><div className="footer-status"><span><span className="footer-dot" />Данные остаются на этом компьютере</span><span>{hasWarnings ? <button className="text-button amber" onClick={() => setView('settings')}>Покрытие с предупреждениями</button> : 'Всё время = доступная локальная история'}<span className="dot-separator">·</span>Codex Stats {__APP_VERSION__}</span></div><a className="icon-attribution" href="https://icons8.ru/" target="_blank" rel="noreferrer">Иконка приложения — Icons8</a></footer>
     </div>
   </>;
 }

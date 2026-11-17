@@ -18,7 +18,7 @@ using Microsoft.Web.WebView2.WinForms;
 [assembly: System.Reflection.AssemblyDescription("Локальная статистика Codex GUI для Windows и WSL")]
 [assembly: System.Reflection.AssemblyCompany("Codex Stats")]
 [assembly: System.Reflection.AssemblyProduct("Codex Stats")]
-[assembly: System.Reflection.AssemblyVersion("0.1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("0.2.0.0")]
 
 namespace CodexStats.Desktop
 {
@@ -52,10 +52,13 @@ namespace CodexStats.Desktop
                 LauncherLog log = new LauncherLog(home);
                 string identity = WindowsIdentity.GetCurrent().User.Value;
                 string name = "CodexStats-" + RuntimeInstaller.HashText(identity + "\n" + home.ToLowerInvariant()).Substring(0, 24);
-                bool created;
-                using (Mutex mutex = new Mutex(true, "Local\\" + name, out created))
+                bool restart = false;
+                using (Mutex mutex = new Mutex(false, "Local\\" + name))
                 {
-                    if (!created && !check) { ActivateExisting(name); return 0; }
+                    bool acquired;
+                    try { acquired = mutex.WaitOne(0); }
+                    catch (AbandonedMutexException) { acquired = true; }
+                    if (!acquired && !check) { ActivateExisting(name); return 0; }
                     try
                     {
                         NodeEnvironment node;
@@ -69,11 +72,16 @@ namespace CodexStats.Desktop
                         {
                             Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs e) { log.Write("ui-error", e.Exception.ToString()); app.ReportFatal(e.Exception); };
                             Application.Run(app);
+                            restart = app.RestartRequested;
                         }
-                        return 0;
                     }
-                    finally { if (created) mutex.ReleaseMutex(); }
+                    finally { if (acquired) mutex.ReleaseMutex(); }
                 }
+                if (restart)
+                {
+                    using (Process next = Process.Start(new ProcessStartInfo(Application.ExecutablePath) { UseShellExecute = false, WorkingDirectory = BaseDirectory })) { }
+                }
+                return 0;
             }
             catch (Exception e)
             {
@@ -109,21 +117,28 @@ namespace CodexStats.Desktop
         private readonly string home, pipeName;
         private readonly NodeEnvironment node;
         private readonly LauncherLog log;
+        private readonly ReleaseUpdater updater;
+        private readonly TableLayoutPanel updateBar;
+        private readonly Label updateLabel;
+        private readonly Button updateButton;
         private readonly System.Windows.Forms.Timer stageTimer;
         private readonly object stageLock = new object();
         private object pendingStage;
         private string lastStage = "", serverOrigin;
-        private TaskCompletionSource<bool> splashReady;
-        private bool closing, allowClose, shown, runActive, fatal, contextDisposed;
+        private TaskCompletionSource<bool> splashReady, dashboardReady;
+        private bool closing, allowClose, shown, runActive, fatal, contextDisposed, browserExitedDuringLaunch;
         private ProcessJob job;
         private OwnedProcess server;
         private CancellationTokenSource runCancel;
         private NamedPipeServerStream pipe;
-        private Task runTask;
+        private Task runTask, updateTask;
         private System.Threading.Timer shutdownWatchdog;
+        public bool RestartRequested { get; private set; }
         public DesktopContext(string home, string pipeName, NodeEnvironment node, LauncherLog log)
         {
             this.home = home; this.pipeName = pipeName; this.node = node; this.log = log;
+            Version assembly = typeof(Program).Assembly.GetName().Version;
+            updater = new ReleaseUpdater(home, Path.Combine(Program.BaseDirectory, "app"), new Version(assembly.Major, assembly.Minor, assembly.Build), log);
             // Keep taskbar participation fixed for the lifetime of this HWND. Changing
             // ShowInTaskbar after WebView2 initialization recreates the Form handle and
             // can detach its browser controller. Until loading-ready the Form is hidden
@@ -132,7 +147,15 @@ namespace CodexStats.Desktop
             try { form.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
             RestoreBounds();
             web = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = form.BackColor };
-            form.Controls.Add(web); MainForm = form;
+            form.Controls.Add(web);
+            updateBar = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 2, RowCount = 1, Padding = new Padding(16, 4, 16, 4), BackColor = Color.FromArgb(35, 33, 51), Visible = false };
+            updateBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            updateBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            updateLabel = new Label { AutoSize = true, Anchor = AnchorStyles.Left, ForeColor = Color.WhiteSmoke };
+            updateButton = new Button { AutoSize = true, FlatStyle = FlatStyle.Flat, ForeColor = Color.WhiteSmoke };
+            updateButton.Click += UpdateButtonClicked;
+            updateBar.Controls.Add(updateLabel, 0, 0); updateBar.Controls.Add(updateButton, 1, 0);
+            form.Controls.Add(updateBar); MainForm = form;
             form.FormClosing += async delegate(object sender, FormClosingEventArgs e)
             {
                 if (allowClose) return;
@@ -175,7 +198,17 @@ namespace CodexStats.Desktop
                 web.CoreWebView2.NavigationStarting += NavigationStarting;
                 web.CoreWebView2.DownloadStarting += delegate(object sender, CoreWebView2DownloadStartingEventArgs e) { e.Cancel = true; };
                 web.CoreWebView2.PermissionRequested += delegate(object sender, CoreWebView2PermissionRequestedEventArgs e) { e.State = CoreWebView2PermissionState.Deny; };
-                web.CoreWebView2.ProcessFailed += delegate(object sender, CoreWebView2ProcessFailedEventArgs e) { if (!closing) ReportFatal(new InvalidOperationException("Процесс WebView2 завершился: " + e.ProcessFailedKind + ". Закройте приложение и повторите запуск.")); };
+                web.CoreWebView2.ProcessFailed += delegate(object sender, CoreWebView2ProcessFailedEventArgs e)
+                {
+                    if (closing) return;
+                    InvalidOperationException error = new InvalidOperationException("Процесс WebView2 завершился: " + e.ProcessFailedKind + ". Закройте приложение и повторите запуск.");
+                    if (dashboardReady != null)
+                    {
+                        browserExitedDuringLaunch |= e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited;
+                        dashboardReady.TrySetException(error);
+                    }
+                    else ReportFatal(error);
+                };
                 await LoadSplash();
                 if (closing) return;
                 shown = true; form.Opacity = 1; form.Show(); Activate();
@@ -198,60 +231,145 @@ namespace CodexStats.Desktop
             runActive = true;
             runCancel = new CancellationTokenSource();
             CancellationToken cancel = runCancel.Token;
-            job = new ProcessJob();
             Exception failure = null;
             try
             {
-                Stage("prepare", "Подготавливаем Codex Stats", "Локальная статистика Windows и WSL");
-                RuntimeInstaller installer = new RuntimeInstaller(home, Path.Combine(Program.BaseDirectory, "app"), node, job, log, Stage, cancel);
-                string runtime = await installer.Prepare(); cancel.ThrowIfCancellationRequested();
-                Stage("server", "Запускаем локальный сервер", "Статистика остаётся на этом компьютере");
-                string instance = Guid.NewGuid().ToString("D");
-                TaskCompletionSource<Dictionary<string, object>> ready = new TaskCompletionSource<Dictionary<string, object>>();
-                Dictionary<string, string> env = new Dictionary<string, string>();
-                env["CODEX_STATS_DESKTOP"] = "1"; env["CODEX_STATS_INSTANCE"] = instance; env["CODEX_STATS_PORT"] = "0"; env["CODEX_STATS_DATA_DIR"] = home;
-                server = job.Start(node.Executable, new string[] { Path.Combine(runtime, "dist", "server", "main.js") }, runtime, env,
-                    delegate(string line)
-                    {
-                        try
-                        {
-                            Dictionary<string, object> data = Json.Read(line);
-                            if (Json.Text(data, "type") == "ready" && Json.Text(data, "instance") == instance) ready.TrySetResult(data);
-                            else if (Json.Text(data, "type") == "error" && !String.IsNullOrWhiteSpace(Json.Text(data, "message")))
-                            { log.Write("server-startup-error", line); ready.TrySetException(new InvalidOperationException(Json.Text(data, "message"))); }
-                            else log.Write("server", line);
-                        }
-                        catch { log.Write("server", line); }
-                    }, delegate(string line) { log.Write("server-error", line); });
-                OwnedProcess active = server;
-                log.Write("server-start", Json.Write(new { pid = active.Id, instance = instance }));
-                Task<int> lifetime = active.Completion;
-                Task ignoredExitNotification = lifetime.ContinueWith(delegate(Task<int> exited) { ready.TrySetException(new InvalidOperationException("Сервер завершился до готовности. Подробности доступны в журнале.")); }, TaskScheduler.Default);
-                Dictionary<string, object> info = await Tasks.Timeout(ready.Task, TimeSpan.FromSeconds(45), cancel, "Сервер не подтвердил готовность за 45 секунд. Подробности доступны в журнале.");
-                int port, pid;
-                if (!Int32.TryParse(Json.Text(info, "port"), out port) || port < 1 || port > 65535 || !Int32.TryParse(Json.Text(info, "pid"), out pid) || pid != active.Id) throw new InvalidOperationException("Сервер вернул неверные сведения о готовности.");
-                serverOrigin = "http://127.0.0.1:" + port;
-                await CheckHealth(serverOrigin, instance, pid, cancel);
-                Stage("open", "Открываем дэшборд", "Сервер готов, загружаем интерфейс"); FlushStage();
-                TaskCompletionSource<bool> navigation = new TaskCompletionSource<bool>();
-                EventHandler<CoreWebView2NavigationCompletedEventArgs> completed = delegate(object sender, CoreWebView2NavigationCompletedEventArgs e)
+                foreach (LaunchPackage candidate in updater.Candidates())
                 {
-                    if (!IsServerUrl(web.Source == null ? "" : web.Source.AbsoluteUri)) return;
-                    if (e.IsSuccess) navigation.TrySetResult(true); else navigation.TrySetException(new InvalidOperationException("Не удалось открыть дэшборд: " + e.WebErrorStatus));
-                };
-                web.CoreWebView2.NavigationCompleted += completed;
-                try { web.CoreWebView2.Navigate(serverOrigin + "/"); await Tasks.Timeout(navigation.Task, TimeSpan.FromSeconds(30), cancel, "Дэшборд не загрузился за 30 секунд."); }
-                finally { web.CoreWebView2.NavigationCompleted -= completed; }
-                log.Write("dashboard-ready", serverOrigin);
-                MonitorServer(lifetime, cancel);
+                    cancel.ThrowIfCancellationRequested();
+                    if (web.Source == null || web.Source.AbsoluteUri != LoadingUrl) await LoadSplash();
+                    try
+                    {
+                        cancel.ThrowIfCancellationRequested();
+                        updater.Begin(candidate);
+                        await StartDashboard(candidate, cancel);
+                        cancel.ThrowIfCancellationRequested();
+                        updater.Confirm(candidate);
+                        log.Write("dashboard-ready", serverOrigin);
+                        MonitorServer(server.Completion, cancel);
+                        updateTask = CheckForUpdates(candidate.Version, cancel);
+                        return;
+                    }
+                    catch (Exception e)
+                    {
+                        cancel.ThrowIfCancellationRequested();
+                        failure = e;
+                        if (candidate.Downloaded) updater.Reject(candidate.Version, e.Message);
+                        else log.Write("bundled-startup-error", e.ToString());
+                    }
+                    await StopFailedAttempt();
+                    if (browserExitedDuringLaunch && candidate.Downloaded && !closing)
+                    {
+                        RestartRequested = true;
+                        form.Close();
+                        return;
+                    }
+                }
             }
-            catch (OperationCanceledException) { }
-            catch (Exception e)
-            {
-                failure = e;
-            }
+            catch (Exception e) { if (cancel.IsCancellationRequested) return; failure = e; }
             finally { runActive = false; }
             if (failure != null && !closing) await ShowError(failure);
+        }
+        private async Task StartDashboard(LaunchPackage candidate, CancellationToken cancel)
+        {
+            browserExitedDuringLaunch = false;
+            job = new ProcessJob();
+            if (candidate.Trial) Stage("prepare", "Применяем обновление Codex Stats", "Версия " + candidate.Version);
+            else Stage("prepare", "Подготавливаем Codex Stats", "Локальная статистика Windows и WSL");
+            FlushStage();
+            RuntimeInstaller installer = new RuntimeInstaller(home, candidate.Directory, node, job, log, Stage, cancel);
+            string runtime = await installer.Prepare(); cancel.ThrowIfCancellationRequested();
+            Stage("server", "Запускаем локальный сервер", "Статистика остаётся на этом компьютере");
+            string instance = Guid.NewGuid().ToString("D");
+            TaskCompletionSource<Dictionary<string, object>> ready = new TaskCompletionSource<Dictionary<string, object>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Dictionary<string, string> env = new Dictionary<string, string>();
+            env["CODEX_STATS_DESKTOP"] = "1"; env["CODEX_STATS_INSTANCE"] = instance; env["CODEX_STATS_PORT"] = "0"; env["CODEX_STATS_DATA_DIR"] = home;
+            server = job.Start(node.Executable, new string[] { Path.Combine(runtime, "dist", "server", "main.js") }, runtime, env,
+                delegate(string line)
+                {
+                    try
+                    {
+                        Dictionary<string, object> data = Json.Read(line);
+                        if (Json.Text(data, "type") == "ready" && Json.Text(data, "instance") == instance) ready.TrySetResult(data);
+                        else if (Json.Text(data, "type") == "error" && !String.IsNullOrWhiteSpace(Json.Text(data, "message")))
+                        { log.Write("server-startup-error", line); ready.TrySetException(new InvalidOperationException(Json.Text(data, "message"))); }
+                        else log.Write("server", line);
+                    }
+                    catch { log.Write("server", line); }
+                }, delegate(string line) { log.Write("server-error", line); });
+            OwnedProcess active = server;
+            log.Write("server-start", Json.Write(new { pid = active.Id, instance = instance }));
+            Task<int> lifetime = active.Completion;
+            Task ignoredExitNotification = lifetime.ContinueWith(delegate(Task<int> exited) { ready.TrySetException(new InvalidOperationException("Сервер завершился до готовности. Подробности доступны в журнале.")); }, TaskScheduler.Default);
+            Dictionary<string, object> info = await Tasks.Timeout(ready.Task, TimeSpan.FromSeconds(45), cancel, "Сервер не подтвердил готовность за 45 секунд. Подробности доступны в журнале.");
+            int port, pid;
+            if (!Int32.TryParse(Json.Text(info, "port"), out port) || port < 1 || port > 65535 || !Int32.TryParse(Json.Text(info, "pid"), out pid) || pid != active.Id) throw new InvalidOperationException("Сервер вернул неверные сведения о готовности.");
+            serverOrigin = "http://127.0.0.1:" + port;
+            await CheckHealth(serverOrigin, instance, pid, cancel);
+            Stage("open", "Открываем дэшборд", "Сервер готов, загружаем интерфейс"); FlushStage();
+            TaskCompletionSource<bool> page = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            dashboardReady = page;
+            EventHandler<CoreWebView2NavigationCompletedEventArgs> completed = delegate(object sender, CoreWebView2NavigationCompletedEventArgs e)
+            {
+                if (!e.IsSuccess && IsServerUrl(web.Source == null ? "" : web.Source.AbsoluteUri))
+                    page.TrySetException(new InvalidOperationException("Не удалось открыть дэшборд: " + e.WebErrorStatus));
+            };
+            web.CoreWebView2.NavigationCompleted += completed;
+            try
+            {
+                web.CoreWebView2.Navigate(serverOrigin + "/");
+                await Tasks.Timeout(Task.WhenAny(page.Task, lifetime), TimeSpan.FromSeconds(30), cancel, "Дэшборд не подтвердил готовность за 30 секунд.");
+                if (lifetime.IsCompleted) throw new InvalidOperationException("Локальный сервер завершился до открытия дэшборда.");
+                await page.Task;
+                if (browserExitedDuringLaunch) throw new InvalidOperationException("Процесс WebView2 завершился до подтверждения запуска приложения.");
+            }
+            finally { dashboardReady = null; web.CoreWebView2.NavigationCompleted -= completed; }
+        }
+        private async Task StopFailedAttempt()
+        {
+            serverOrigin = null;
+            if (job != null) { job.Dispose(); job = null; }
+            OwnedProcess failed = server; server = null;
+            if (failed == null) return;
+            using (failed)
+            {
+                await Tasks.Timeout(failed.Completion, TimeSpan.FromSeconds(5), CancellationToken.None, "Не удалось завершить локальный сервер предыдущей попытки.");
+            }
+        }
+        private async Task CheckForUpdates(Version running, CancellationToken cancel)
+        {
+            try
+            {
+                while (!closing)
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    ShowUpdateNotice(running);
+                    await Task.Delay(updater.TimeUntilCheck, cancel);
+                    try { await updater.Check(running, cancel); }
+                    catch (Exception e) { if (!cancel.IsCancellationRequested) log.Write("update-check-error", e.Message); }
+                }
+            }
+            catch (OperationCanceledException) { }
+        }
+        private void ShowUpdateNotice(Version running)
+        {
+            Version available = updater.Available(running);
+            Version rolledBack = updater.RolledBackVersion;
+            bool needsLauncher = available != null && updater.NeedsNewLauncher(available);
+            if (available != null)
+            {
+                updateLabel.Text = needsLauncher ? "Для Codex Stats " + available + " нужна новая оболочка" : "Обновление Codex Stats " + available + " готово";
+                updateButton.Text = needsLauncher ? "Открыть релиз" : "Перезапустить";
+                updateButton.Tag = needsLauncher;
+            }
+            else if (rolledBack != null) updateLabel.Text = "Не удалось запустить версию " + rolledBack + ". Открыта рабочая версия.";
+            updateButton.Visible = available != null;
+            updateBar.Visible = available != null || rolledBack != null;
+        }
+        private void UpdateButtonClicked(object sender, EventArgs e)
+        {
+            if ((bool)updateButton.Tag) OpenExternal(ReleaseUpdater.ReleasesPage);
+            else { RestartRequested = true; form.Close(); }
         }
         private async void MonitorServer(Task<int> lifetime, CancellationToken token)
         {
@@ -277,6 +395,7 @@ namespace CodexStats.Desktop
         private async Task ShowError(Exception error)
         {
             log.Write("startup-error", error.ToString());
+            updateBar.Hide();
             if (runCancel != null) runCancel.Cancel();
             if (job != null) { job.Dispose(); job = null; }
             if (closing) return;
@@ -305,11 +424,18 @@ namespace CodexStats.Desktop
         }
         private async void MessageReceived(object sender, CoreWebView2WebMessageReceivedEventArgs e)
         {
-            if (closing || !String.Equals(e.Source, LoadingUrl, StringComparison.Ordinal)) return;
+            if (closing) return;
+            bool fromSplash = String.Equals(e.Source, LoadingUrl, StringComparison.Ordinal);
+            if (!fromSplash && (dashboardReady == null || !IsServerUrl(e.Source))) return;
             try
             {
                 Dictionary<string, object> message = Json.Read(e.WebMessageAsJson);
                 string type = Json.Text(message, "type");
+                if (!fromSplash)
+                {
+                    if (type == "dashboard-ready") dashboardReady.TrySetResult(true);
+                    return;
+                }
                 if (type == "loading-ready") { if (splashReady != null) splashReady.TrySetResult(true); }
                 else if (type == "close") form.Close();
                 else if (type == "logs") { if (File.Exists(log.PathName)) Process.Start(new ProcessStartInfo("notepad.exe", OwnedProcess.Quote(log.PathName)) { UseShellExecute = false }); }
@@ -360,6 +486,7 @@ namespace CodexStats.Desktop
                 if (job != null) { job.Dispose(); job = null; }
                 log.Write("shutdown", "owned job closed");
                 if (runTask != null) { try { await Tasks.Timeout(Complete(runTask), TimeSpan.FromSeconds(3), CancellationToken.None, "shutdown"); } catch { } }
+                if (updateTask != null) { try { await Tasks.Timeout(Complete(updateTask), TimeSpan.FromSeconds(3), CancellationToken.None, "shutdown"); } catch { } }
             }
             catch (Exception e) { log.Write("shutdown-error", e.ToString()); }
             finally
