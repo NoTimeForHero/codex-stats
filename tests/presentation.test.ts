@@ -1,6 +1,15 @@
 import { describe,it,expect } from 'vitest';
-import { costNote,costValue } from '../src/client/format';
+import { costNote,costValue,speedPresentation } from '../src/client/format';
 import { emptyTotals } from '../src/server/analytics.js';
+
+it('shows only a strict speed majority and reports the shares of mixed requests',()=>{
+  const equal=speedPresentation({standard:1,fast:1,ultrafast:0,other:0});
+  expect(equal.badge).toBeUndefined();
+  expect(equal.tooltip?.replace(/\s+/g,' ')).toBe('Standard 50 % · Fast 50 %');
+  expect(speedPresentation({standard:2,fast:4,ultrafast:4,other:0}).badge).toBeUndefined();
+  expect(speedPresentation({standard:1,fast:3,ultrafast:1,other:0}).badge).toBe('fast');
+  expect(speedPresentation({standard:1,fast:0,ultrafast:2,other:0}).badge).toBe('ultrafast');
+});
 
 describe('unknown API estimates in the UI',()=>{
   it('does not render unknown-volume calls as zero dollars',()=>{

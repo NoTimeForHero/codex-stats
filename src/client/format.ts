@@ -1,4 +1,17 @@
-import type { Cost, Totals } from '../shared/types';
+import { speedModes, type Cost, type ModelModes, type SpeedMode, type Totals } from '../shared/types';
+
+export const speedLabels: Record<SpeedMode, string> = {
+  standard: 'Standard', fast: 'Fast', ultrafast: 'Ultra-Fast', other: 'Другой режим',
+};
+const percentFormat = new Intl.NumberFormat('ru-RU', { style: 'percent', maximumFractionDigits: 2 });
+export function speedPresentation(counts: ModelModes[string] | undefined) {
+  if (!counts) return {};
+  const used = speedModes.filter(mode => counts[mode] > 0);
+  const total = used.reduce((sum, mode) => sum + counts[mode], 0);
+  const badge = counts.fast * 2 > total ? 'fast' : counts.ultrafast * 2 > total ? 'ultrafast' : undefined;
+  const tooltip = used.length > 1 ? used.map(mode => `${speedLabels[mode]} ${percentFormat.format(counts[mode] / total)}`).join(' · ') : undefined;
+  return { badge, tooltip } as const;
+}
 
 export const exact = (value: number | null) => value === null ? '—' : new Intl.NumberFormat('ru-RU').format(value);
 export const compact = (value: number | null) => value === null ? '—' : new Intl.NumberFormat('ru-RU', { notation: 'compact', maximumFractionDigits: 1 }).format(value);

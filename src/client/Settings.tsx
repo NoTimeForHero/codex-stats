@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { Settings as UserSettings } from '../shared/types';
 import { api, type Config, type Status, type WslDiscovery } from './api';
-import { dateTime, duration, exact } from './format';
+import { dateTime, duration, exact, speedLabels } from './format';
 import { Empty, ErrorBox, Icon, Panel } from './ui';
 
 const issueLabels: Record<string, string> = {
@@ -104,9 +104,14 @@ export function Settings({ config, status, onSaved, onSync }: { config: Config; 
     {tab === 'prices' && <>
       <Panel title="Снимок тарифов API" subtitle={`${config.prices.scenario} · ${config.prices.currency} за 1 млн токенов`} actions={<a className="button small" href={config.prices.source} target="_blank" rel="noreferrer">Прайс OpenAI ↗</a>}>
         <div className="notice"><span>Вся выбранная история пересчитывается по одному снимку цен. Это оценка API-эквивалента, а не исторический счёт и не стоимость вашей подписки ChatGPT.</span></div>
-        <div className="table-scroll"><table><thead><tr><th>Точная модель</th><th>Вход</th><th>Чтение кэша</th><th>Запись 30 мин</th><th>Запись 12 ч</th><th>Выход</th><th>Порог контекста</th></tr></thead><tbody>{config.prices.models.map(model => <tr key={model.id}><td className="model-cell">{model.id}</td><td>{rate(model.input)}</td><td>{model.cached === null ? '—' : rate(model.cached)}</td><td>{model.write30 === null ? '—' : rate(model.write30)}</td><td>{model.write12 === null ? '—' : rate(model.write12)}</td><td>{rate(model.output)}</td><td>{model.threshold === null ? '—' : exact(model.threshold)}</td></tr>)}</tbody></table></div>
+        <div className="table-scroll"><table><thead><tr><th>Точная модель</th><th>Режим</th><th>Вход</th><th>Чтение кэша</th><th>Запись 30 мин</th><th>Запись 12 ч</th><th>Выход</th><th>Порог контекста</th></tr></thead>
+          <tbody>{config.prices.models.flatMap(model => (['standard', 'fast', 'ultrafast'] as const).map(mode => {
+            const tariff = mode === 'standard' ? model : model.accelerated?.[mode];
+            if (!tariff) return null;
+            return <tr key={model.id + ':' + mode}><td className="model-cell">{model.id}</td><td>{speedLabels[mode]}</td><td>{rate(tariff.input)}</td><td>{tariff.cached === null ? '—' : rate(tariff.cached)}</td><td>{tariff.write30 === null ? '—' : rate(tariff.write30)}</td><td>{tariff.write12 === null ? '—' : rate(tariff.write12)}</td><td>{rate(tariff.output)}</td><td>{tariff.threshold === null ? '—' : exact(tariff.threshold)}</td></tr>;
+          }))}</tbody></table></div>
         {config.prices.liteLlmUpdatedAt !== undefined && <p className="fine-print">Последнее добавление тарифов из <a href="https://models.litellm.ai/" target="_blank" rel="noreferrer">LiteLLM</a> · {dateTime(config.prices.liteLlmUpdatedAt, config.settings.timezone)}</p>}
-        <p className="fine-print">{config.prices.note}</p><p className="fine-print">Длинный контекст оценивается по входу отдельного вызова; для GPT-5.5 повышенные ставки применяются к соответствующей сессии. Если срок записи кэша неизвестен, показывается диапазон. Reasoning уже входит в выход.</p><p className="fine-print">Версия: <code>{config.prices.version}</code>. Неизвестный тариф отмечается отдельно; расход не подменяется нулём.</p>
+        <p className="fine-print">{config.prices.note}</p><p className="fine-print">Длинный контекст оценивается по входу отдельного вызова; для Standard у GPT-5.5 повышенные ставки применяются ко всей сессии. Если срок записи кэша неизвестен, показывается диапазон. Reasoning уже входит в выход.</p><p className="fine-print">Версия: <code>{config.prices.version}</code>. Неизвестный тариф отмечается отдельно; расход не подменяется нулём.</p>
       </Panel>
       <Panel title="Как считается стоимость"><div className="formula">(обычный вход × ставка входа + чтение кэша × ставка чтения + запись кэша × ставка записи + выход × ставка выхода) / 1 000 000</div><p className="fine-print">Обычный вход = весь вход − чтение кэша − отдельно учтённая запись кэша. Для полностью известных категорий используется точная сумма. Встроенные инструменты, изображения, внешние сервисы и налоги в токенную оценку не входят.</p></Panel>
     </>}

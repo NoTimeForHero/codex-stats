@@ -17,6 +17,22 @@ function harness(){
   return {parser,events,issues,turns,feed,context,record,checkpoint};
 }
 describe('Codex usage normalization',()=>{
+  it('tracks thread and turn speeds, with the response speed taking precedence',()=>{
+    const h=harness();
+    h.context();
+    h.record('before');
+    h.feed('event_msg',{type:'thread_settings_applied',thread_settings:{model:'gpt-6.1-sol',service_tier:'priority'}});
+    h.record('fast');
+    h.feed('token_usage_record',{response_id:'downgraded',usage:usage(),response_service_tier:'default'});
+    h.feed('turn_context',{turn_id:'turn',service_tier:'ultrafast'});
+    h.record('ultra');
+    h.context('next');
+    h.feed('token_usage_record',{response_id:'next',usage:usage()});
+    h.feed('event_msg',{type:'thread_settings_applied',thread_settings:{model:'gpt-6.1-sol',service_tier:'default'}});
+    h.feed('token_usage_record',{response_id:'standard',usage:usage()});
+    expect([...h.events.values()].map(event=>event.speed)).toEqual([undefined,'fast','standard','ultrafast','fast','standard']);
+    expect(h.events.get('a:response:downgraded')?.speedFromResponse).toBe(true);
+  });
   it('does not add cache or reasoning to the total',()=>expect(tokens(usage())).toMatchObject({input:100,output:20,total:120,cached:50,reasoning:5}));
   it('preserves unknown categories',()=>expect(tokens({total_tokens:10})).toMatchObject({total:10,input:null,write:null}));
   it('does not double count records and repeated cumulative notifications',()=>{

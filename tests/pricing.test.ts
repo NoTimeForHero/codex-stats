@@ -94,6 +94,48 @@ it('uses the bundled prices when the saved snapshot is unreadable and the downlo
   } finally { catalog.close(); }
 });
 
+it('migrates the old price cache and adds missing tiers without overwriting saved rates', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  vi.setSystemTime(new Date('2026-11-18T10:00:00Z'));
+  const dir = temp(), model = 'gpt-6.1-sol';
+  const file = path.join(dir, 'prices-cache.json');
+  fs.writeFileSync(file, JSON.stringify({
+    schema: 1, checkedAt: Date.now(), updatedAt: Date.now() - day,
+    models: [{ id: firstModel, input: 3, cached: 0.1, write30: null, write12: null, output: 10, threshold: null, longContextScope: 'request' }],
+  }));
+  const remote = {
+    ...rate,
+    input_cost_per_token_priority: 0.000004,
+    output_cost_per_token_priority: 0.00002,
+    cache_read_input_token_cost_priority: 0.0000002,
+    input_cost_per_token_above_272k_tokens_priority: 0.000008,
+    output_cost_per_token_above_272k_tokens_priority: 0.00003,
+    cache_read_input_token_cost_above_272k_tokens_priority: 0.0000004,
+    input_cost_per_token_ultrafast: 0.000006,
+    output_cost_per_token_ultrafast: 0.00003,
+  };
+  const download = vi.fn().mockResolvedValueOnce(Response.json({ [model]: remote, [firstModel]: remote }))
+    .mockResolvedValueOnce(Response.json({ [model]: { ...remote, input_cost_per_token_priority: 0.0004 } }));
+  vi.stubGlobal('fetch', download);
+  const catalog = new PriceCatalog(dir);
+  try {
+    expect(catalog.snapshot.models.at(-1)?.input).toBe(3);
+    catalog.start(vi.fn());
+    await vi.advanceTimersByTimeAsync(0);
+    const find = () => catalog.snapshot.models.find(price => price.id === model);
+    expect(find()).toMatchObject({
+      input: 2, accelerated: {
+        fast: { input: 4, output: 20, threshold: 272000, longRates: { input: 8, output: 30, cached: 0.4 } },
+        ultrafast: { input: 6, output: 30, threshold: 272000 },
+      },
+    });
+    expect(catalog.snapshot.models.at(-1)?.input).toBe(3);
+    expect(new PriceCatalog(dir).snapshot).toEqual(catalog.snapshot);
+    await vi.advanceTimersByTimeAsync(day);
+    expect(find()?.accelerated?.fast?.input).toBe(4);
+  } finally { catalog.close(); }
+});
+
 it('serves the bundled snapshot while a check is pending and applies the new rates to indexed usage', async () => {
   const download = Promise.withResolvers<Response>();
   const fetchMock = vi.fn(() => download.promise);

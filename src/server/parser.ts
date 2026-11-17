@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
-import type { Thread, Tokens, Turn, UsageEvent } from '../shared/types.js';
+import type { SpeedMode, Thread, Tokens, Turn, UsageEvent } from '../shared/types.js';
 import { tokenFields } from '../shared/types.js';
 
-export const PARSER_VERSION = 4;
+export const PARSER_VERSION = 5;
 export const hash = (v: unknown) => createHash('sha256').update(typeof v === 'string' ? v : JSON.stringify(v)).digest('hex').slice(0, 24);
 export function milliseconds(value: unknown): number | null {
   if (typeof value === 'number' && Number.isFinite(value)) return value < 100_000_000_000 ? value * 1000 : value;
@@ -10,6 +10,21 @@ export function milliseconds(value: unknown): number | null {
   return null;
 }
 const value = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : null;
+function speedMode(value: unknown): SpeedMode | undefined {
+  if (typeof value !== 'string' || !value) return;
+  switch (value) {
+    case 'auto':
+    case 'default':
+    case 'standard': return 'standard';
+    case 'priority':
+    case 'fast': return 'fast';
+    case 'ultrafast': return 'ultrafast';
+    default: return 'other';
+  }
+}
+export function speedEvidence(event: UsageEvent) {
+  return event.speedFromResponse ? 2 : event.speed ? 1 : 0;
+}
 export function tokens(raw: any): Tokens {
   const input = value(raw?.input_tokens), output = value(raw?.output_tokens);
   return {
@@ -30,6 +45,8 @@ function remaining(a: Tokens, covered: Tokens): Tokens {
 }
 export interface ParserState {
   version: number; threadId: string; turnId: string | null; model: string | null; provider: string;
+  threadSpeed?: SpeedMode;
+  turnSpeed?: { id: string; speed: SpeedMode };
   account: string; previous: Tokens | null; pending: Tokens; sum: Tokens;
   checkpoint: Tokens | null; checkpointSum: Tokens | null; recordCheckpoint: Tokens | null;
   checkpointRecord: Tokens | null; reset: boolean; events: number;
@@ -52,10 +69,16 @@ export class RolloutParser {
       forkedFrom:thread.forkedFrom,firstRecordOwner:null,lastRecord:null,counterBase:zero(),recordBase:zero(),
     };
   }
-  private emit(usage: Tokens, id: string, at: number, quality: UsageEvent['quality'], owner = this.state.threadId, turnId = this.state.turnId) {
+  private emit(usage: Tokens, id: string, at: number, quality: UsageEvent['quality'], owner = this.state.threadId, turnId = this.state.turnId, responseSpeed?: SpeedMode) {
     if (usage.total === null) this.sink.issue('unknown_tokens', owner);
     if (usage.input !== null && ((usage.cached || 0) + (usage.write || 0) > usage.input)) this.sink.issue('invalid_cache', owner);
     const event: UsageEvent = { ...usage, id, at, quality, threadId: owner, turnId, model: this.state.model, provider: this.state.provider };
+    if (responseSpeed) {
+      event.speed = responseSpeed;
+      event.speedFromResponse = true;
+    } else if (quality === 'record' && owner === this.state.threadId) {
+      event.speed = this.state.turnSpeed?.id === turnId ? this.state.turnSpeed.speed : this.state.threadSpeed;
+    }
     const added = this.sink.event(event);
     if (added) { this.state.sum = add(this.state.sum, usage); this.state.events++; }
     return added;
@@ -67,6 +90,8 @@ export class RolloutParser {
     if (e.type === 'session_meta') {
       s.threadId = p.id || p.session_id || s.threadId;
       s.provider = p.model_provider || s.provider;
+      s.threadSpeed = speedMode(p.service_tier);
+      s.turnSpeed = undefined;
       s.account = p.creator_account_id ? hash(p.creator_account_id) : s.account;
       s.forkedFrom=p.forked_from_id||s.forkedFrom;
       const source = typeof p.source === 'string' ? p.source : p.source ? JSON.stringify(p.source) : null;
@@ -82,8 +107,16 @@ export class RolloutParser {
     if (e.type === 'turn_context') {
       s.model = typeof p.model === 'string' ? p.model : s.model;
       s.turnId = p.turn_id || s.turnId;
+      if (s.turnSpeed?.id !== s.turnId) s.turnSpeed = undefined;
+      if (s.turnId && Object.hasOwn(p, 'service_tier')) {
+        const speed = speedMode(p.service_tier);
+        s.turnSpeed = speed ? { id: s.turnId, speed } : undefined;
+      }
     }
-    if (e.type === 'event_msg' && p.type === 'thread_settings_applied' && p.thread_settings?.model) s.model = p.thread_settings.model;
+    if (e.type === 'event_msg' && p.type === 'thread_settings_applied' && p.thread_settings) {
+      s.model = p.thread_settings.model || s.model;
+      s.threadSpeed = speedMode(p.thread_settings.service_tier);
+    }
     if ((e.type === 'event_msg' && p.type === 'model_rerouted') || e.type === 'model_rerouted') s.model = p.to_model || p.toModel || s.model;
     if (e.type === 'token_usage_record') {
       if (at === null) { this.sink.issue('missing_timestamp', s.threadId); return; }
@@ -93,7 +126,8 @@ export class RolloutParser {
         const initial=subtract(tokens(p.thread_token_usage),usage);
         if (tokenFields.every(k=>initial[k]===null||initial[k]!>=0)) s.recordBase=initial;
       }
-      if (this.emit(usage, id, at, 'record', owner, p.turn_id || s.turnId)) {
+      const responseSpeed = speedMode(p.response_service_tier ?? p.usage?.service_tier ?? p.service_tier);
+      if (this.emit(usage, id, at, 'record', owner, p.turn_id || s.turnId, responseSpeed)) {
         s.firstRecordOwner ||= owner;s.lastRecord=usage;
         s.pending = add(s.pending, usage);
         if (p.thread_token_usage) s.recordCheckpoint=subtract(tokens(p.thread_token_usage),s.recordBase);

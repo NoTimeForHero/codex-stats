@@ -2,6 +2,10 @@ export const tokenFields = ['input', 'cached', 'write', 'output', 'reasoning', '
 export type TokenField = typeof tokenFields[number];
 export type Tokens = Record<TokenField, number | null>;
 export type Period = 'today' | '7' | '30' | 'all';
+export const speedModes = ['standard', 'fast', 'ultrafast', 'other'] as const;
+export type SpeedMode = typeof speedModes[number];
+export type AcceleratedMode = 'fast' | 'ultrafast';
+export type ModelModes = Record<string, Record<SpeedMode, number>>;
 
 export interface Thread {
   id: string; title: string; createdAt: number; catalogAt: number;
@@ -16,6 +20,8 @@ export interface Thread {
 export interface UsageEvent extends Tokens {
   id: string; threadId: string; turnId: string | null; at: number;
   model: string | null; provider: string; quality: 'record' | 'legacy';
+  speed?: SpeedMode;
+  speedFromResponse?: true;
 }
 
 export interface Turn {
@@ -50,11 +56,15 @@ export interface PriceRates {
   write12: number | null;
   output: number;
 }
-export interface Price extends PriceRates {
-  id: string;
+export interface TierPrice extends PriceRates {
   threshold: number | null;
-  longContextScope: 'request' | 'session';
   longRates?: PriceRates;
+}
+export type AcceleratedPrices = Partial<Record<AcceleratedMode, TierPrice>>;
+export interface Price extends TierPrice {
+  id: string;
+  longContextScope: 'request' | 'session';
+  accelerated?: AcceleratedPrices;
 }
 export interface PriceSnapshot {
   version: string;
@@ -86,10 +96,10 @@ export interface Overview {
 }
 export interface HistoryRow {
   thread: Thread; totals: Totals; duration: number | null; active: boolean;
-  unknownDuration: number; children: number; warnings: string[];
+  unknownDuration: number; children: number; warnings: string[]; modelModes: ModelModes;
 }
 export interface HistoryPage { items: HistoryRow[]; nextCursor: string | null; total: number; revision: number }
 export interface ThreadDetail {
   row: HistoryRow; byModel: Breakdown[]; agents: HistoryRow[];
-  turns: (Turn & { totals: Totals })[];
+  turns: (Turn & { totals: Totals; modelModes: ModelModes })[];
 }

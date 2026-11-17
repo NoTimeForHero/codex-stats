@@ -103,6 +103,23 @@ describe('streaming local collection',()=>{
       expect(report.events).toBe(1);expect(report.issues.some(i=>i.code==='source_replaced')).toBe(false);
     } finally {f.close();}
   });
+  it('enriches already indexed requests with their historical speed during migration',async()=>{
+    const f=fixture();
+    try {
+      const settings=event('event_msg',{type:'thread_settings_applied',thread_settings:{model:'gpt-6.1-sol',service_tier:'priority'}});
+      fs.writeFileSync(f.file,f.content.replace(event('turn_context',{turn_id:'turn',model:'gpt-6.1-sol'}),settings+event('turn_context',{turn_id:'turn',model:'gpt-6.1-sol'})));
+      await collect(f.source,f.index);
+      const old=openIndex(f.index);
+      old.exec("UPDATE files SET state=json_set(state,'$.version',4); UPDATE events SET data=json_remove(data,'$.speed')");
+      old.close();
+      expect((await collect(f.source,f.index)).events).toBe(1);
+      const db=openIndex(f.index);
+      try {
+        const saved=db.prepare('SELECT data FROM events').get() as {data:string};
+        expect(JSON.parse(saved.data)).toMatchObject({speed:'fast',total:120});
+      } finally {db.close();}
+    } finally {f.close();}
+  });
   it('retains unavailable facts from an older parser with an explicit unverified warning',async()=>{
     const f=fixture();
     try {

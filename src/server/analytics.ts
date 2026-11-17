@@ -1,6 +1,6 @@
 import { Decimal } from 'decimal.js';
 import { DateTime } from 'luxon';
-import type { Breakdown,Cost,HistoryRow,Overview,Period,Price,PriceSnapshot,SeriesPoint,Settings,Thread,ThreadDetail,Totals,Turn,UsageEvent } from '../shared/types.js';
+import type { Breakdown,Cost,HistoryRow,ModelModes,Overview,Period,Price,PriceSnapshot,SeriesPoint,Settings,Thread,ThreadDetail,Totals,Turn,UsageEvent } from '../shared/types.js';
 import { tokenFields } from '../shared/types.js';
 import { bundledPrices } from './pricing.js';
 import { isDesktop } from './source.js';
@@ -24,14 +24,17 @@ export function priceEvent(e:UsageEvent,aliases:Record<string,string>={},forceLo
 }
 function calculateCost(e:UsageEvent,rate:Price|undefined,forceLong:boolean):Cost {
   const result=emptyCost();
-  const write=e.write ?? (rate?.write30===null ? 0 : null);
-  if (!rate || !knownToken(e.input) || !knownToken(e.output) || !knownToken(e.cached) || !knownToken(write) ||
-      e.cached+write>e.input || (e.cached>0 && rate.cached===null) || (write>0 && rate.write30===null)) {
+  const speed=e.speed??'standard';
+  const tier=speed==='standard'?rate:speed==='other'?undefined:rate?.accelerated?.[speed];
+  const longSession=speed==='standard'&&forceLong&&rate?.longContextScope==='session';
+  const long=!!tier && tier.threshold!==null && (longSession || (e.input??0)>tier.threshold);
+  const rates=long?(tier?.longRates??(speed==='standard'?tier:undefined)):tier;
+  const write=e.write ?? (rates?.write30===null ? 0 : null);
+  if (!rates || !knownToken(e.input) || !knownToken(e.output) || !knownToken(e.cached) || !knownToken(write) ||
+      e.cached+write>e.input || (e.cached>0 && rates.cached===null) || (write>0 && rates.write30===null)) {
     result.unpriced=e.total??0;result.unpricedCalls=1;return result;
   }
-  const long=rate.threshold!==null && ((forceLong&&rate.longContextScope==='session') || e.input>rate.threshold);
-  const rates=(long ? rate.longRates : undefined) ?? rate;
-  const useBundledMultipliers=long && !rate.longRates;
+  const useBundledMultipliers=long && speed==='standard' && !tier?.longRates;
   const inputMultiplier=useBundledMultipliers?2:1,outputMultiplier=useBundledMultipliers?1.5:1;
   const base=new Money(e.input-e.cached-write).mul(rates.input).add(new Money(e.cached).mul(rates.cached??0)).mul(inputMultiplier).add(new Money(e.output).mul(rates.output).mul(outputMultiplier));
   result.low=base.add(new Money(write).mul(rates.write30??0).mul(inputMultiplier)).div(1e6).toString();
@@ -88,13 +91,23 @@ class Aggregate {
 }
 const modelName=(e:UsageEvent)=>e.model||'Неизвестная модель';
 const lastMessage=(t:Thread)=>t.lastMessageAt??t.catalogAt;
+function requestModes(events:UsageEvent[]):ModelModes {
+  const modes:ModelModes=Object.create(null);
+  for(const event of events){
+    if(event.quality!=='record'||!event.model)continue;
+    const counts=modes[event.model]??={standard:0,fast:0,ultrafast:0,other:0};
+    counts[event.speed??'standard']++;
+  }
+  return modes;
+}
 
 /** One immutable revision of the index, settings and prices. */
 export class Analytics {
   threads:Map<string,Thread>;events:UsageEvent[];turns:Turn[];
   private eventMap=new Map<string,UsageEvent[]>();private turnMap=new Map<string,Turn[]>();
   private familyMap=new Map<string,UsageEvent[]>();private members=new Map<string,Thread[]>();
-  private rootMap=new Map<string,string>();private desktopMap=new Map<string,boolean>();private totalsMap=new Map<string,Totals>();
+  private rootMap=new Map<string,string>();private desktopMap=new Map<string,boolean>();
+  private summaries=new Map<string,{totals:Totals;modelModes:ModelModes}>();
   private prepared=new WeakMap<UsageEvent,PreparedEvent>();private longSessions=new Set<string>();
   private readonly rates:ReadonlyMap<string,Price>;
   constructor(threads:Thread[],events:UsageEvent[],turns:Turn[],public settings:Settings,readonly prices:PriceSnapshot=bundledPrices){
@@ -202,10 +215,13 @@ export class Analytics {
     const thread=this.threads.get(id)!;const events=own?(this.eventMap.get(id)||[]):this.familyEvents(id);
     const members=own||this.root(id)!==id?[thread]:(this.members.get(id)||[thread]);
     const missing=members.filter(t=>!this.eventMap.get(t.id)?.length);
-    const cacheKey=id+(own?':own':'');let totals=this.totalsMap.get(cacheKey);if(!totals){
-      totals=this.summarize(events);for(const member of missing)totals=mergeTotals(totals,this.missingTotals(member));
-      totals.chats=1;this.totalsMap.set(cacheKey,totals);
+    const cacheKey=id+(own?':own':'');let summary=this.summaries.get(cacheKey);if(!summary){
+      let totals=this.summarize(events);for(const member of missing)totals=mergeTotals(totals,this.missingTotals(member));
+      totals.chats=1;
+      summary={totals,modelModes:requestModes(events)};
+      this.summaries.set(cacheKey,summary);
     }
+    const {totals,modelModes}=summary;
     const children=own?0:Math.max(0,members.length-1);
     const warnings:string[]=[];
     if(members.some(t=>!t.available))warnings.push('source_unavailable');if(!thread.originator)warnings.push('origin_unknown');
@@ -213,7 +229,7 @@ export class Analytics {
     if(totals.cost.unpriced||totals.cost.unpricedCalls)warnings.push('unpriced');if(totals.cost.ranged)warnings.push('cache_range');
     if(thread.lastMessageAt===null)warnings.push('catalog_date');
     const origins=[...new Set(members.flatMap(t=>t.origins||[]))];
-    return {thread:origins.length?{...thread,origins}:thread,totals,...turnDuration(this.turnMap.get(id)||[]),children,warnings};
+    return {thread:origins.length?{...thread,origins}:thread,totals,modelModes,...turnDuration(this.turnMap.get(id)||[]),children,warnings};
   }
   history(f:Filters={}):HistoryRow[] {
     const dayBounds=f.activityDay?DateTime.fromISO(f.activityDay,{zone:this.settings.timezone}).startOf('day'):null;
@@ -233,7 +249,8 @@ export class Analytics {
     return {row:this.row(id),byModel:this.grouped(events,e=>[modelName(e),modelName(e)]),
       agents:(this.members.get(id)||[]).filter(t=>t.id!==id).map(t=>this.row(t.id,true)),
       turns:[...(this.turnMap.get(id)||[])].sort((a,b)=>(b.start??0)-(a.start??0)).map(t=>{
-        const usage=turnEvents.get(t.id)||[];return {...t,totals:usage.length?this.summarize(usage):{...this.missingTotals({...this.threads.get(id)!,dbTokens:null}),chats:1}};
+        const usage=turnEvents.get(t.id)||[];
+        return {...t,modelModes:requestModes(usage),totals:usage.length?this.summarize(usage):{...this.missingTotals({...this.threads.get(id)!,dbTokens:null}),chats:1}};
       })};
   }
   options(){

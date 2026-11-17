@@ -1,6 +1,7 @@
 import { describe,it,expect } from 'vitest';
 import { Analytics,periodBounds,priceEvent,turnDuration } from '../src/server/analytics.js';
 import { blankThread } from '../src/server/source.js';
+import { bundledPrices } from '../src/server/pricing.js';
 import type { Settings,Turn,UsageEvent } from '../src/shared/types.js';
 
 const settings:Settings={sourcePath:'test',timezone:'Europe/Moscow',aliases:{}};
@@ -8,6 +9,41 @@ const event=(patch:Partial<UsageEvent>={}):UsageEvent=>({id:'r',threadId:'root',
   input:1000000,cached:500000,write:0,output:100000,reasoning:20000,total:1100000,model:'gpt-6.1-sol',provider:'openai',quality:'record',...patch});
 const thread=(id='root')=>({...blankThread(id),originator:'Codex Desktop',source:'vscode',available:true});
 describe('API estimates',()=>{
+  it('prices each request by tier and counts only requests of that model within each scope',()=>{
+    const sol=bundledPrices.models.find(model=>model.id==='gpt-6.1-sol')!;
+    const prices={...bundledPrices,models:[{...sol,accelerated:{
+      fast:{input:4,cached:.2,write30:5,write12:10,output:20,threshold:272000},
+      ultrafast:{input:9,cached:.4,write30:11,write12:22,output:35,threshold:272000,
+        longRates:{input:15,cached:.8,write30:24,write12:48,output:54}},
+    }}]};
+    const calls=[
+      event({id:'standard',input:100000,cached:50000,output:10000,total:110000}),
+      event({id:'fast',speed:'fast',input:100000,cached:50000,output:10000,total:110000}),
+      event({id:'ultra',speed:'ultrafast',input:100000,cached:50000,output:10000,total:110000,turnId:'other-turn'}),
+      event({id:'legacy',quality:'legacy',input:100000,cached:50000,output:10000,total:110000}),
+      event({id:'long-ultra',speed:'ultrafast',input:300000,cached:0,output:10000,total:310000,turnId:'other-turn'}),
+      event({id:'long-fast',speed:'fast',input:300000,cached:0,output:10000,total:310000,turnId:'other-turn'}),
+    ];
+    const turn=(id:string):Turn=>({id,threadId:'root',start:0,end:100,duration:100,status:'completed'});
+    const a=new Analytics([thread()],calls,[turn('turn'),turn('other-turn')],settings,prices);
+    expect(calls.map(e=>a.summarize([e]).cost.low)).toEqual(['0.205','0.41','0.82','0.205','5.04','0']);
+    expect(a.summarize(calls).cost.unpricedCalls).toBe(1);
+    const detail=a.detail('root')!;
+    expect(detail.row.modelModes[sol.id]).toEqual({standard:1,fast:2,ultrafast:2,other:0});
+    expect(detail.turns.find(t=>t.id==='turn')?.modelModes[sol.id]).toMatchObject({standard:1,fast:1,ultrafast:0});
+    expect(detail.turns.find(t=>t.id==='other-turn')?.modelModes[sol.id]).toMatchObject({standard:0,fast:1,ultrafast:2});
+  });
+  it('keeps the GPT-5.5 Standard session rule separate from its Fast request prices',()=>{
+    const base=bundledPrices.models.find(model=>model.id==='gpt-5.5')!;
+    const prices={...bundledPrices,models:[{...base,accelerated:{
+      fast:{input:12.5,cached:1.25,write30:null,write12:null,output:75,threshold:272000},
+    }}]};
+    const fast=event({id:'fast',model:base.id,speed:'fast',input:100000,cached:50000,output:10000,total:110000});
+    const long=event({id:'long',model:base.id,input:300000,cached:0,output:0,total:300000});
+    const a=new Analytics([thread()],[fast,long],[],settings,prices);
+    expect(a.summarize([fast]).cost.low).toBe('1.4375');
+    expect(a.summarize([long]).cost.low).toBe('3');
+  });
   it('prices GPT-6.1 Terra usage, cache writes and long context at its published rates',()=>{
     const terra={model:'gpt-6.1-terra'};
     const short=priceEvent(event({...terra,input:100000,cached:50000,output:10000,total:110000}));

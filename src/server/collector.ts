@@ -3,7 +3,7 @@ import path from 'node:path';
 import { createZstdDecompress } from 'node:zlib';
 import type { ImportIssue, ImportReport, Thread, Turn, UsageEvent } from '../shared/types.js';
 import { openIndex } from './db.js';
-import { PARSER_VERSION, RolloutParser, hash, type ParserState } from './parser.js';
+import { PARSER_VERSION, RolloutParser, hash, speedEvidence, type ParserState } from './parser.js';
 import { blankThread, readCatalog, type Catalog } from './source.js';
 import { IncompleteZstdError, validateZstdFile, zstdFrames } from './zstd.js';
 
@@ -148,7 +148,14 @@ export async function collect(sourcePath: string, indexDir: string, onProgress: 
             const oldEvent=JSON.parse(prior.data) as UsageEvent;
             if (refreshLegacy && event.quality==='legacy' && oldEvent.quality==='legacy' && !regeneratedLegacy.has(event.id)) {
               replaceEvent.run({...event,data:JSON.stringify(event)});regeneratedLegacy.add(event.id);
-            } else if (['input','cached','write','output','reasoning','total'].some(k => oldEvent[k as keyof UsageEvent]!==event[k as keyof UsageEvent])) issue('duplicate_conflict',event.threadId);
+            } else if (['input','cached','write','output','reasoning','total'].some(k => oldEvent[k as keyof UsageEvent]!==event[k as keyof UsageEvent])) {
+              issue('duplicate_conflict',event.threadId);
+            } else if (speedEvidence(event)>speedEvidence(oldEvent)) {
+              const updated={...oldEvent,speed:event.speed,speedFromResponse:event.speedFromResponse};
+              replaceEvent.run({...updated,data:JSON.stringify(updated)});
+            } else if (event.speed && oldEvent.speed && event.speed!==oldEvent.speed && speedEvidence(event)===speedEvidence(oldEvent)) {
+              issue('duplicate_conflict',event.threadId);
+            }
           } else eventInsert.run({...event,data:JSON.stringify(event)});
           return occurrence.run(file,event.id).changes>0;
         },

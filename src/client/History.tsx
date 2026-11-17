@@ -1,20 +1,32 @@
 import { useEffect, useRef, useState } from 'react';
 import { DateTime } from 'luxon';
-import type { HistoryPage, HistoryRow, ThreadDetail } from '../shared/types';
+import type { HistoryPage, HistoryRow, ModelModes, ThreadDetail } from '../shared/types';
 import { ApiError, api, query, type Config } from './api';
-import { costNote, costValue, dateTime, duration, exact, warningLabels } from './format';
+import { costNote, costValue, dateTime, duration, exact, speedLabels, speedPresentation, warningLabels } from './format';
 import { FilterSelects, type Filters } from './Overview';
 import { CostDisplay, Empty, ErrorBox, Icon, Loading, Origins, Panel, TokenTable } from './ui';
 
+function ModelNames({ models, modes, fallback, separator = ', ' }: {
+  models: string[]; modes: ModelModes; fallback: string; separator?: string;
+}) {
+  if (!models.length) return fallback;
+  return models.map((model, index) => {
+    const { badge, tooltip } = speedPresentation(Object.hasOwn(modes, model) ? modes[model] : undefined);
+    return <span key={model}>{index > 0 && separator}<span className={tooltip ? 'model-with-mode-help' : undefined} title={tooltip}>
+      {model}{badge && <span className={`model-speed-badge ${badge}`}>{speedLabels[badge]}</span>}
+    </span></span>;
+  });
+}
+
 function Row({ row, timezone, onOpen }: { row: HistoryRow; timezone: string; onOpen: () => void }) {
   return <button className="history-row" onClick={onOpen} aria-label={`Детали: ${row.thread.title}`}>
-    <span className="history-main"><span className="history-title">{row.thread.title || 'Без названия'}{row.active && <span className="pill live">Выполняется</span>}</span><span className="history-meta"><span className="project-name" title={row.thread.cwd}>{row.thread.project}</span><span>·</span><span>{dateTime(row.thread.lastMessageAt ?? row.thread.catalogAt, timezone, true)}</span>{row.thread.lastMessageAt === null && <span className="amber">по каталогу</span>}{row.thread.archived && <span className="tag">Архив</span>}{row.children > 0 && <span className="tag">{row.children} подаг.</span>}<Origins origins={row.thread.origins} /></span><span className="history-models">{row.totals.models.join(' · ') || row.thread.model || 'Модель неизвестна'}{row.warnings.length > 0 && <span className="warning-dot" title={row.warnings.map(w => warningLabels[w] || w).join(' · ')} aria-label="Неполные данные" />}</span><span className="history-mobile-tokens">{exact(row.totals.total)} токенов за чат</span></span>
+    <span className="history-main"><span className="history-title">{row.thread.title || 'Без названия'}{row.active && <span className="pill live">Выполняется</span>}</span><span className="history-meta"><span className="project-name" title={row.thread.cwd}>{row.thread.project}</span><span>·</span><span>{dateTime(row.thread.lastMessageAt ?? row.thread.catalogAt, timezone, true)}</span>{row.thread.lastMessageAt === null && <span className="amber">по каталогу</span>}{row.thread.archived && <span className="tag">Архив</span>}{row.children > 0 && <span className="tag">{row.children} подаг.</span>}<Origins origins={row.thread.origins} /></span><span className="history-models"><ModelNames models={row.totals.models} modes={row.modelModes} fallback={row.thread.model || "Модель неизвестна"} separator=" · " />{row.warnings.length > 0 && <span className="warning-dot" title={row.warnings.map(w => warningLabels[w] || w).join(' · ')} aria-label="Неполные данные" />}</span><span className="history-mobile-tokens">{exact(row.totals.total)} токенов за чат</span></span>
     <span className="history-duration"><strong>{duration(row.duration)}</strong><small>{row.unknownDuration ? 'Есть ходы без времени' : 'Время ходов'}</small></span>
     <span className="history-tokens"><strong>{exact(row.totals.total)}</strong><small>токенов за чат</small></span>
     <span className="history-cost"><CostDisplay totals={row.totals} /></span><span className="row-chevron"><Icon name="arrow" size={16} /></span>
   </button>;
 }
-function Detail({ id, timezone, close }: { id: string; timezone: string; close: () => void }) {
+function Detail({ id, timezone, revision, close }: { id: string; timezone: string; revision: string; close: () => void }) {
   const [data, setData] = useState<ThreadDetail | null>(null);
   const [error, setError] = useState('');
   const [retry, setRetry] = useState(0);
@@ -39,10 +51,10 @@ function Detail({ id, timezone, close }: { id: string; timezone: string; close: 
     return () => { document.body.style.overflow = overflow; window.removeEventListener('keydown', key); previous?.focus(); };
   }, [close]);
   useEffect(() => {
-    const controller = new AbortController(); setData(null); setError('');
+    const controller = new AbortController(); setError('');
     api<ThreadDetail>(`thread/${encodeURIComponent(id)}`, undefined, controller.signal).then(setData).catch(e => { if (!controller.signal.aborted) setError(e.message); });
     return () => controller.abort();
-  }, [id, retry]);
+  }, [id, retry, revision]);
   return <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) close(); }}><div className="detail-modal" role="dialog" aria-modal="true" aria-labelledby="detail-title" ref={dialogRef}>
     <div className="modal-heading"><div><span className="eyebrow">Локальные данные · за весь чат</span><h2 id="detail-title">{data?.row.thread.title || 'Детали чата'}</h2></div><button ref={closeRef} className="icon-button" onClick={close} aria-label="Закрыть детали"><Icon name="close" /></button></div>
     {error ? <ErrorBox message={error} retry={() => setRetry(n => n + 1)} /> : !data ? <Loading /> : <div className="modal-content">
@@ -52,9 +64,9 @@ function Detail({ id, timezone, close }: { id: string; timezone: string; close: 
       <TokenTable totals={data.row.totals} />
       <p className="fine-print">Время родительских ходов уже включает ожидание подагентов; длительности агентов повторно не прибавлены. Ожидание инструментов и подтверждений внутри хода может входить в измерение.</p>
       <div className="detail-tabs segmented">{([['turns', `Ходы · ${data.turns.length}`], ['models', `Модели · ${data.byModel.length}`], ['agents', `Подагенты · ${data.agents.length}`]] as const).map(([key, label]) => <button key={key} className={tab === key ? 'selected' : ''} aria-pressed={tab === key} onClick={() => setTab(key)}>{label}</button>)}</div>
-      {tab === 'turns' && (data.turns.length ? <div className="table-scroll"><table><thead><tr><th>Начало хода</th><th>Состояние</th><th>Длительность</th><th>Токены</th><th>Модели</th><th>Оценка API</th></tr></thead><tbody>{data.turns.map(turn => <tr key={turn.id}><td>{dateTime(turn.start, timezone, true)}</td><td>{({ inProgress: 'Выполняется', completed: 'Завершён', interrupted: 'Прерван', failed: 'Ошибка' } as Record<string, string>)[turn.status] || turn.status || 'Неизвестно'}</td><td>{duration(turn.duration)}</td><td>{exact(turn.totals.total)}</td><td className="model-cell">{turn.totals.models.join(', ') || '—'}</td><td title={costNote(turn.totals)}>{costValue(turn.totals.cost, turn.totals.calls)}{turn.totals.cost.unpriced > 0 && <span className="amber"> *</span>}</td></tr>)}</tbody></table></div> : <Empty title="Нет данных о ходах">Общий расход может быть известен без детализации длительности.</Empty>)}
-      {tab === 'models' && (data.byModel.length ? <div className="table-scroll"><table><thead><tr><th>Модель</th><th>Все токены</th><th>Вход</th><th>Выход</th><th>Чтение кэша</th><th>Запись кэша</th><th>Оценка API</th></tr></thead><tbody>{data.byModel.map(row => <tr key={row.id}><td className="model-cell">{row.name}</td><td>{exact(row.totals.total)}</td><td>{exact(row.totals.input)}</td><td>{exact(row.totals.output)}</td><td>{exact(row.totals.cached)}</td><td>{exact(row.totals.write)}</td><td title={costNote(row.totals)}>{costValue(row.totals.cost, row.totals.calls)}{row.totals.cost.unpriced > 0 && <span className="amber"> *</span>}</td></tr>)}</tbody></table></div> : <Empty title="Модели не определены">В журнале нет подробных событий расхода.</Empty>)}
-      {tab === 'agents' && (data.agents.length ? <div className="agent-list">{data.agents.map(agent => <details className="agent-detail" key={agent.thread.id}><summary><span>{agent.thread.title || 'Подагент'}<small>{agent.totals.models.join(', ') || 'Модель неизвестна'}</small></span><span>{costValue(agent.totals.cost, agent.totals.calls)}</span></summary><Origins origins={agent.thread.origins} /><TokenTable totals={agent.totals} /><p className="fine-print">Собственный расход подагента · время: {duration(agent.duration)} · {costNote(agent.totals)}</p></details>)}</div> : <Empty title="Подагентов нет">В локальных данных не обнаружены дочерние чаты.</Empty>)}
+      {tab === 'turns' && (data.turns.length ? <div className="table-scroll"><table><thead><tr><th>Начало хода</th><th>Состояние</th><th>Длительность</th><th>Токены</th><th>Модели</th><th>Оценка API</th></tr></thead><tbody>{data.turns.map(turn => <tr key={turn.id}><td>{dateTime(turn.start, timezone, true)}</td><td>{({ inProgress: 'Выполняется', completed: 'Завершён', interrupted: 'Прерван', failed: 'Ошибка' } as Record<string, string>)[turn.status] || turn.status || 'Неизвестно'}</td><td>{duration(turn.duration)}</td><td>{exact(turn.totals.total)}</td><td className="model-cell"><ModelNames models={turn.totals.models} modes={turn.modelModes} fallback="—" /></td><td title={costNote(turn.totals)}>{costValue(turn.totals.cost, turn.totals.calls)}{turn.totals.cost.unpriced > 0 && <span className="amber"> *</span>}</td></tr>)}</tbody></table></div> : <Empty title="Нет данных о ходах">Общий расход может быть известен без детализации длительности.</Empty>)}
+      {tab === 'models' && (data.byModel.length ? <div className="table-scroll"><table><thead><tr><th>Модель</th><th>Все токены</th><th>Вход</th><th>Выход</th><th>Чтение кэша</th><th>Запись кэша</th><th>Оценка API</th></tr></thead><tbody>{data.byModel.map(row => <tr key={row.id}><td className="model-cell"><ModelNames models={[row.name]} modes={data.row.modelModes} fallback="—" /></td><td>{exact(row.totals.total)}</td><td>{exact(row.totals.input)}</td><td>{exact(row.totals.output)}</td><td>{exact(row.totals.cached)}</td><td>{exact(row.totals.write)}</td><td title={costNote(row.totals)}>{costValue(row.totals.cost, row.totals.calls)}{row.totals.cost.unpriced > 0 && <span className="amber"> *</span>}</td></tr>)}</tbody></table></div> : <Empty title="Модели не определены">В журнале нет подробных событий расхода.</Empty>)}
+      {tab === 'agents' && (data.agents.length ? <div className="agent-list">{data.agents.map(agent => <details className="agent-detail" key={agent.thread.id}><summary><span>{agent.thread.title || 'Подагент'}<small><ModelNames models={agent.totals.models} modes={agent.modelModes} fallback="Модель неизвестна" /></small></span><span>{costValue(agent.totals.cost, agent.totals.calls)}</span></summary><Origins origins={agent.thread.origins} /><TokenTable totals={agent.totals} /><p className="fine-print">Собственный расход подагента · время: {duration(agent.duration)} · {costNote(agent.totals)}</p></details>)}</div> : <Empty title="Подагентов нет">В локальных данных не обнаружены дочерние чаты.</Empty>)}
       <p className="fine-print">ID чата: <code>{data.row.thread.id}</code> · Полные сообщения и вывод инструментов не сохраняются в индексе статистики.</p>
     </div>}
   </div></div>;
@@ -106,6 +118,6 @@ export function History({ config, filters, setFilters, revision, activityDay, cl
       {!page.items.length ? <Empty title="Чаты не найдены">Измените поиск, период или фильтры. Проверьте источник данных в настройках, если импорт уже завершён.</Empty> : <div className="history-list">{page.items.map(row => <Row key={row.thread.id} row={row} timezone={config.settings.timezone} onOpen={() => setSelected(row.thread.id)} />)}</div>}
       <div className="history-pagination">{page.nextCursor ? <button className="button load-more" onClick={() => void loadMore()} disabled={loading || expired}>{loading ? <><span className="spinner" />Загрузка…</> : 'Загрузить ещё'}{!loading && <span>+30</span>}</button> : page.items.length > 0 && <span className="end-list"><Icon name="check" size={16} />Все чаты по фильтрам загружены</span>}<span className="fine-print">Показано {exact(page.items.length)} из {exact(page.total)} · {config.settings.timezone}</span></div>
     </Panel>}
-    {selected && <Detail id={selected} timezone={config.settings.timezone} close={closeDetail} />}
+    {selected && <Detail key={selected} id={selected} timezone={config.settings.timezone} revision={revision} close={closeDetail} />}
   </div>;
 }

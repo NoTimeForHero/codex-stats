@@ -1,6 +1,6 @@
 import type { ImportIssue,ImportReport,Thread,Tokens,Turn,UsageEvent } from '../shared/types.js';
 import { tokenFields } from '../shared/types.js';
-import { hash } from './parser.js';
+import { hash, speedEvidence } from './parser.js';
 
 /** Source order is metadata priority: pass the Windows GUI catalog first. */
 export interface MergeSource {
@@ -123,6 +123,9 @@ export function mergeSources(sources:MergeSource[]):MergeResult {
       for(const k of tokenFields){if(base[k]===null)base[k]=e[k];else if(e[k]!==null&&base[k]!==e[k])conflict=true;}
       if(base.model===null)base.model=e.model;else if(e.model!==null&&base.model!==e.model)conflict=true;
       if(base.turnId===null)base.turnId=e.turnId;else if(e.turnId!==null&&base.turnId!==e.turnId)conflict=true;
+      if(speedEvidence(e)>speedEvidence(base)){
+        base.speed=e.speed;base.speedFromResponse=e.speedFromResponse;
+      }else if(e.speed&&base.speed&&e.speed!==base.speed&&speedEvidence(e)===speedEvidence(base))conflict=true;
       base.at=Math.min(base.at,e.at);
     }
     const owners=[...new Set(rows.map(c=>c.event.threadId))];

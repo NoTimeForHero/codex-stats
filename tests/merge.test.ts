@@ -44,6 +44,13 @@ describe('cross-source response identities',()=>{
     const conflict=mergeSources([source('A',[event('r')]),source('B',[event('r',{...tokens(200)})])]);
     expect(conflict.events).toHaveLength(1);expect(conflict.issues.map(i=>i.code)).toContain('cross_source_usage_conflict');
   });
+  it('uses the response tier over the selected tier when deduplicating copies',()=>{
+    const result=mergeSources([source('Windows',[event('r',{speed:'fast'})]),
+      source('WSL',[event('r',{speed:'standard',speedFromResponse:true})])]);
+    expect(result.events).toHaveLength(1);
+    expect(result.events[0]).toMatchObject({speed:'standard',speedFromResponse:true});
+    expect(result.issues).toHaveLength(0);
+  });
   it('uses original response ownership across an explicitly known fork',()=>{
     const fork=thread({id:'fork',forkedFrom:'root'});
     const result=mergeSources([source('A',[event('inherited')]),source('B',[event('inherited',{threadId:'fork'})],{threads:[fork]})]);

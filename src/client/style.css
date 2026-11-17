@@ -50,3 +50,18 @@ select option{color:#d0cfdf;background:#181922}
 .icon-attribution:hover{color:#c6bdff;text-decoration:underline;text-underline-offset:3px}
 @media(max-width:850px){.footer-status{flex-direction:column;align-items:flex-start;gap:8px}}
 @media(max-width:620px){.icon-attribution{font-size:9px}}
+
+.model-speed-badge {
+  display: inline-block;
+  margin-inline-start: 6px;
+  padding: 1px 6px;
+  border: 1px solid;
+  border-radius: 10px;
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.model-speed-badge.fast { color: #91ead8; background: #153832; border-color: #32665b; }
+.model-speed-badge.ultrafast { color: #dbc5ff; background: #302244; border-color: #634984; }
+.model-with-mode-help { text-decoration: underline dotted; text-underline-offset: 3px; }
