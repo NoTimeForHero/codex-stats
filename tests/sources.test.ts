@@ -7,7 +7,7 @@ import Database from 'better-sqlite3';
 import { collectSources, readSources, configuredSources, wslSource, sourceIndex, clearSources } from '../src/server/sources.js';
 import { readCatalog } from '../src/server/source.js';
 import { Analytics } from '../src/server/analytics.js';
-import { loadSettings, validateSettings } from '../src/server/config.js';
+import { loadSettings, saveSettings, validateSettings } from '../src/server/config.js';
 import type { Settings } from '../src/shared/types.js';
 
 const adapter=vi.hoisted(()=>({discoverWsl:vi.fn(),readWslSource:vi.fn()}));
@@ -18,9 +18,9 @@ beforeEach(()=>{vi.resetAllMocks();adapter.discoverWsl.mockResolvedValue([{distr
 afterEach(()=>{for(const dir of dirs.splice(0))fs.rmSync(dir,{recursive:true,force:true});});
 const at='2026-10-22T09:00:00Z';
 const line=(type:string,payload:unknown)=>JSON.stringify({type,payload,timestamp:at})+'\n';
-function journal(thread='task',response='r1'){
-  return line('session_meta',{id:thread,originator:'Codex Desktop',source:'vscode',model_provider:'openai'})+
-    line('turn_context',{turn_id:'turn-'+thread,model:'gpt-6.1-sol'})+
+function journal(thread='task',response='r1',metadata:{originator:string;source:string;model?:string}={originator:'Codex Desktop',source:'vscode'}){
+  return line('session_meta',{id:thread,originator:metadata.originator,source:metadata.source,model_provider:'openai'})+
+    line('turn_context',{turn_id:'turn-'+thread,model:metadata.model??'gpt-6.1-sol'})+
     line('event_msg',{type:'task_started',turn_id:'turn-'+thread})+
     line('token_usage_record',{response_id:response,thread_id:thread,usage:{input_tokens:100,cached_input_tokens:50,cache_write_input_tokens:0,output_tokens:20,reasoning_output_tokens:10}})+
     line('event_msg',{type:'task_complete',turn_id:'turn-'+thread,completed_at:'2026-10-22T09:01:00Z',duration_ms:60000});
@@ -36,6 +36,25 @@ function setup(windows:string,wsl:string){
   return {directory,settings};
 }
 describe('Windows and WSL collection',()=>{
+  it('includes terminal and exec journals by default and filters them using the same snapshot',async()=>{
+    const windows=source(journal()),wsl=source(journal('exec','r3',{originator:'codex_exec',source:'exec',model:'gpt-6-sol'}));
+    fs.writeFileSync(path.join(windows.root,'sessions','rollout-cli.jsonl'),journal('cli','r2',{originator:'codex-tui',source:'vscode'}));
+    const {directory,settings}=setup(windows.root,wsl.root);
+    await collectSources(settings,directory);
+    const {threads,events,turns}=readSources(directory,settings);
+    const enabled=new Analytics(threads,events,turns,settings);
+    expect(enabled.overview('all').totals).toMatchObject({calls:3,total:360});
+    expect(enabled.history().map(row=>row.thread.id).sort()).toEqual(['cli','exec','task']);
+    expect(enabled.detail('exec')?.row.thread.origins).toEqual(['WSL · Ubuntu']);
+    expect(enabled.options().models).toContain('gpt-6-sol');
+
+    const disabled=new Analytics(threads,events,turns,{...settings,includeCli:false});
+    expect(disabled.overview('all').totals).toMatchObject({calls:1,total:120});
+    expect(disabled.history().map(row=>row.thread.id)).toEqual(['task']);
+    expect(disabled.detail('cli')).toBeNull();
+    expect(disabled.detail('exec')).toBeNull();
+    expect(disabled.options().models).not.toContain('gpt-6-sol');
+  });
   it('deduplicates copied/compressed journals and retains unique new WSL answers across repeated syncs',async()=>{
     const windows=source(journal()),wsl=source(journal(),true),s=setup(windows.root,wsl.root);
     await collectSources(s.settings,s.directory);
@@ -140,7 +159,16 @@ describe('Windows and WSL collection',()=>{
     expect(fs.readFileSync(windows.file)).toEqual(before[0]);expect(fs.readFileSync(wsl.file)).toEqual(before[1]);
   });
 });
-describe('WSL settings migration and validation',()=>{
+describe('settings migration and validation',()=>{
+  it('enables CLI for existing settings and persists an explicit opt-out',()=>{
+    const directory=temp(),settings={sourcePath:temp(),timezone:'Europe/Moscow',aliases:{}};
+    fs.writeFileSync(path.join(directory,'settings.json'),JSON.stringify(settings));
+    expect(loadSettings(directory).includeCli).toBe(true);
+    expect(validateSettings(settings).includeCli).toBe(true);
+    expect(()=>validateSettings({...settings,includeCli:'false'})).toThrow();
+    saveSettings(validateSettings({...settings,includeCli:false}),directory);
+    expect(loadSettings(directory).includeCli).toBe(false);
+  });
   it('enables automatic detection for an existing Windows-only installation',()=>{
     const directory=temp();fs.writeFileSync(path.join(directory,'settings.json'),JSON.stringify({sourcePath:temp(),timezone:'Europe/Moscow',aliases:{}}));
     expect(loadSettings(directory).wsl).toEqual({enabled:true,sources:[]});

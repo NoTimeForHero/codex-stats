@@ -11,7 +11,7 @@ export function loadSettings(dir = dataDir()): Settings {
   fs.mkdirSync(dir, { recursive: true });
   let saved: Partial<Settings> = {};
   if (fs.existsSync(path.join(dir, 'settings.json'))) saved = JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8'));
-  return { sourcePath: defaultSource(), timezone: 'Europe/Moscow', aliases: {}, wsl: { enabled: true, sources: [] }, ...saved };
+  return { sourcePath: defaultSource(), timezone: 'Europe/Moscow', aliases: {}, includeCli: true, wsl: { enabled: true, sources: [] }, ...saved };
 }
 export function validateSettings(raw: unknown): Settings {
   if (!raw || typeof raw !== 'object') throw new Error('Настройки должны быть объектом');
@@ -23,6 +23,7 @@ export function validateSettings(raw: unknown): Settings {
   try { new Intl.DateTimeFormat('ru', { timeZone: s.timezone }).format(); }
   catch { throw new Error('Укажите поддерживаемый часовой пояс IANA'); }
   if (!s.aliases || typeof s.aliases !== 'object' || Array.isArray(s.aliases) || Object.entries(s.aliases).some(([k,v]) => !k || typeof v !== 'string' || !v || k.length > 150 || v.length > 150)) throw new Error('Неверная таблица алиасов');
+  if (s.includeCli !== undefined && typeof s.includeCli !== 'boolean') throw new Error('Неверная настройка учёта Codex CLI');
   const wsl=s.wsl ?? {enabled:true,sources:[]};
   if (!wsl || typeof wsl.enabled!=='boolean' || !Array.isArray(wsl.sources) || wsl.sources.length>16) throw new Error('Неверные настройки WSL');
   const seen=new Set<string>();
@@ -31,7 +32,7 @@ export function validateSettings(raw: unknown): Settings {
     const key=source.distro.toLowerCase()+':'+(source.path?path.posix.normalize(source.path).replace(/\/$/,'')||'/':'');
     if(seen.has(key))throw new Error('Источник WSL указан дважды');seen.add(key);
   }
-  return { sourcePath: path.resolve(s.sourcePath), timezone: s.timezone, aliases: { ...s.aliases }, wsl:{enabled:wsl.enabled,sources:wsl.sources.map(s=>({...s,path:s.path?path.posix.normalize(s.path).replace(/\/$/,'')||'/':''}))} };
+  return { sourcePath: path.resolve(s.sourcePath), timezone: s.timezone, aliases: { ...s.aliases }, includeCli: s.includeCli ?? true, wsl:{enabled:wsl.enabled,sources:wsl.sources.map(s=>({...s,path:s.path?path.posix.normalize(s.path).replace(/\/$/,'')||'/':''}))} };
 }
 export function saveSettings(settings: Settings, dir = dataDir()) {
   fs.writeFileSync(path.join(dir, 'settings.json.tmp'), JSON.stringify(settings, null, 2), { mode: 0o600 });

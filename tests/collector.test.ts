@@ -7,7 +7,7 @@ import { Readable } from 'node:stream';
 import Database from 'better-sqlite3';
 import { collect } from '../src/server/collector.js';
 import { openIndex } from '../src/server/db.js';
-import { blankThread, isDesktop, readCatalog } from '../src/server/source.js';
+import { blankThread, readCatalog, sessionClient } from '../src/server/source.js';
 import { IncompleteZstdError, validateZstdFile } from '../src/server/zstd.js';
 
 const event=(type:string,payload:any)=>JSON.stringify({type,payload,timestamp:'2026-10-22T12:00:00Z'})+'\n';
@@ -59,7 +59,7 @@ describe('streaming local collection',()=>{
       fs.writeFileSync(f.file,f.content);
       await collect(f.source,f.index);await collect(f.source,f.index);
       const db=openIndex(f.index),thread=JSON.parse((db.prepare("SELECT data FROM threads WHERE id='t'").get() as any).data);db.close();
-      expect(thread.originator).toBe('Codex Desktop');expect(isDesktop(thread,new Map())).toBe(true);
+      expect(thread.originator).toBe('Codex Desktop');expect(sessionClient(thread,new Map())).toBe('desktop');
       expect(readCatalog(f.source).issues).not.toContain('state_schema_unsupported');
     } finally {f.close();}
   });
@@ -87,8 +87,8 @@ describe('streaming local collection',()=>{
   });
   it('includes a CLI-originated helper when its known parent belongs to Desktop',()=>{
     const parent={...blankThread('parent'),originator:'Codex Desktop'},child={...blankThread('child'),parentId:'parent',originator:'codex-tui',source:'cli'};
-    expect(isDesktop(child,new Map([[parent.id,parent],[child.id,child]]))).toBe(true);
-    expect(isDesktop({...child,parentId:null},new Map())).toBe(false);
+    expect(sessionClient(child,new Map([[parent.id,parent],[child.id,child]]))).toBe('desktop');
+    expect(sessionClient({...child,parentId:null},new Map())).toBe('cli');
   });
   it('regenerates legacy facts on a parser upgrade without marking unchanged sources as replaced',async()=>{
     const f=fixture();

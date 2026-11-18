@@ -32,6 +32,7 @@ export function Settings({ config, status, onSaved, onSync }: { config: Config; 
   const [tab, setTab] = useState<'general' | 'prices' | 'diagnostics'>('general');
   const [sourcePath, setSourcePath] = useState(config.settings.sourcePath), [timezone, setTimezone] = useState(config.settings.timezone);
   const [aliases, setAliases] = useState(Object.entries(config.settings.aliases).map(([from, to]) => ({ from, to })));
+  const [includeCli, setIncludeCli] = useState(config.settings.includeCli !== false);
   const [wslEnabled, setWslEnabled] = useState(config.settings.wsl?.enabled !== false);
   const [manualWsl, setManualWsl] = useState(!!config.settings.wsl?.sources.length);
   const [wslSources, setWslSources] = useState(config.settings.wsl?.sources || []);
@@ -67,7 +68,7 @@ export function Settings({ config, status, onSaved, onSync }: { config: Config; 
     try { new Intl.DateTimeFormat('ru-RU', { timeZone: timezone }).format(); } catch { setError('Укажите существующий часовой пояс IANA, например Europe/Moscow.'); return; }
     setSaving(true);
     try {
-      const response = await api<{ settings: UserSettings }>('settings', { sourcePath: sourcePath.trim(), timezone, aliases: normalized, wsl: { enabled: wslEnabled, sources } });
+      const response = await api<{ settings: UserSettings }>('settings', { sourcePath: sourcePath.trim(), timezone, aliases: normalized, includeCli, wsl: { enabled: wslEnabled, sources } });
       await onSaved(response.settings); setSaved('Настройки сохранены. Показатели пересчитаны; источники обновятся при следующем импорте.');
     } catch (e) { setError((e as Error).message); } finally { setSaving(false); }
   }
@@ -85,7 +86,11 @@ export function Settings({ config, status, onSaved, onSync }: { config: Config; 
         <label className="form-field">Папка Codex в Windows<input value={sourcePath} onChange={e => setSourcePath(e.target.value)} spellCheck={false} required placeholder="C:\Users\имя\.codex" /><small>Корень CODEX_HOME с локальными базами и папками sessions / archived_sessions.</small></label>
         <label className="form-field">Часовой пояс<input value={timezone} onChange={e => setTimezone(e.target.value)} list="timezones" spellCheck={false} required /><datalist id="timezones"><option value="Europe/Moscow" /><option value="Europe/London" /><option value="Europe/Berlin" /><option value="Asia/Yekaterinburg" /><option value="Asia/Novosibirsk" /><option value="Asia/Vladivostok" /><option value="UTC" /></datalist><small>Определяет полночь, календарные периоды и даты сообщений. Сегодня + 6 предыдущих дней = период «7 дней».</small></label>
       </Panel>
-      <Panel title="WSL" subtitle="Данные задач, которые Codex GUI выполняет в WSL на этом компьютере." actions={<button className="button small" type="button" onClick={() => void discoverWsl()} disabled={discovering}>{discovering ? <><span className="spinner" />Поиск…</> : 'Найти дистрибутивы'}</button>}>
+      <Panel title="Codex CLI">
+        <label className="checkbox-field"><input type="checkbox" checked={includeCli} onChange={e => setIncludeCli(e.target.checked)} /><span>Учитывать Codex CLI</span></label>
+        <p className="fine-print">Добавляет в обзор и историю сессии терминала и codex exec из подключённых папок Windows и WSL.</p>
+      </Panel>
+      <Panel title="WSL" subtitle="Локальные журналы Codex в дистрибутивах WSL на этом компьютере." actions={<button className="button small" type="button" onClick={() => void discoverWsl()} disabled={discovering}>{discovering ? <><span className="spinner" />Поиск…</> : 'Найти дистрибутивы'}</button>}>
         <label className="checkbox-field"><input type="checkbox" checked={wslEnabled} onChange={e => setWslEnabled(e.target.checked)} /><span>Учитывать расход из WSL</span></label>
         <p className="fine-print wsl-help">Читаются только работающие пользовательские дистрибутивы. Остановленные дистрибутивы автоматически не запускаются.</p>
         {wslError && <ErrorBox message={`Не удалось получить список WSL: ${wslError}`} retry={() => void discoverWsl()} />}

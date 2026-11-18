@@ -134,10 +134,10 @@ describe('calendar and execution time',()=>{
   });
 });
 describe('overview and chat history',()=>{
-  it('groups descendants under the root without counting CLI or guardian as user usage',()=>{
+  it('groups descendants and respects the separate CLI and guardian filters',()=>{
     const child={...thread('child'),parentId:'root',kind:'subagent' as const};
     const service={...thread('review'),kind:'service' as const};const cli={...thread('cli'),originator:'codex-tui',source:'cli'};
-    const a=new Analytics([thread(),child,service,cli],[event(),event({id:'c',threadId:'child'}),event({id:'s',threadId:'review'}),event({id:'cli',threadId:'cli'})],[],settings);
+    const a=new Analytics([thread(),child,service,cli],[event(),event({id:'c',threadId:'child'}),event({id:'s',threadId:'review'}),event({id:'cli',threadId:'cli'})],[],{...settings,includeCli:false});
     const result=a.overview('today',{},Date.parse('2026-10-22T12:00:00Z'));
     expect(result.totals.calls).toBe(2);expect(result.totals.chats).toBe(1);expect(a.history()).toHaveLength(1);expect(a.row('root').children).toBe(1);
     expect(a.history({scope:'service'})).toHaveLength(1);
@@ -162,7 +162,7 @@ describe('overview and chat history',()=>{
   });
   it('inherits GUI provenance for subagents even if they report CLI metadata',()=>{
     const cli={...thread('cli'),parentId:'root',originator:'codex-tui',source:'cli',kind:'subagent' as const};
-    const a=new Analytics([thread(),cli],[event(),event({id:'cli',threadId:'cli'})],[],settings);
+    const a=new Analytics([thread(),cli],[event(),event({id:'cli',threadId:'cli'})],[],{...settings,includeCli:false});
     expect(a.row('root').totals.calls).toBe(2);expect(a.row('root').children).toBe(1);
   });
   it('keeps child token costs while measuring elapsed time only on root turns',()=>{

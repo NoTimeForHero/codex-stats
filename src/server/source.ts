@@ -83,11 +83,14 @@ export function readCatalog(root: string): Catalog {
   }
   return catalogFromMetadata(metadata);
 }
-export function isDesktop(thread: Thread, all: Map<string,Thread>, seen = new Set<string>()): boolean {
-  if (seen.has(thread.id)) return false; seen.add(thread.id);
+export function sessionClient(thread: Thread, all: Map<string,Thread>, seen = new Set<string>()): 'desktop' | 'cli' | 'unknown' {
+  if (seen.has(thread.id)) return 'unknown';
+  seen.add(thread.id);
   // Spawn lineage identifies the user-facing client; helper processes can carry
-  // a CLI originator even when their parent task was started in Desktop.
-  if (thread.parentId && all.has(thread.parentId)) return isDesktop(all.get(thread.parentId)!,all,seen);
-  if (thread.originator === 'codex-tui' || thread.source === 'cli') return false;
-  return thread.originator === 'Codex Desktop' || thread.source === 'vscode';
+  // different client metadata than the task that started them.
+  const parent = thread.parentId ? all.get(thread.parentId) : undefined;
+  if (parent) return sessionClient(parent, all, seen);
+  if (thread.source === 'cli' || thread.source === 'exec' || thread.originator === 'codex-tui' || thread.originator === 'codex_exec') return 'cli';
+  if (thread.originator === 'Codex Desktop' || thread.source === 'vscode') return 'desktop';
+  return 'unknown';
 }

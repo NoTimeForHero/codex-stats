@@ -3,7 +3,7 @@ import { DateTime } from 'luxon';
 import type { Breakdown,Cost,HistoryRow,ModelModes,Overview,Period,Price,PriceSnapshot,SeriesPoint,Settings,Thread,ThreadDetail,Totals,Turn,UsageEvent } from '../shared/types.js';
 import { tokenFields } from '../shared/types.js';
 import { bundledPrices } from './pricing.js';
-import { isDesktop } from './source.js';
+import { sessionClient } from './source.js';
 
 // Keep the smallest published per-token rate even when summing near the safe
 // integer token limit. Do not change decimal.js global configuration.
@@ -106,7 +106,7 @@ export class Analytics {
   threads:Map<string,Thread>;events:UsageEvent[];turns:Turn[];
   private eventMap=new Map<string,UsageEvent[]>();private turnMap=new Map<string,Turn[]>();
   private familyMap=new Map<string,UsageEvent[]>();private members=new Map<string,Thread[]>();
-  private rootMap=new Map<string,string>();private desktopMap=new Map<string,boolean>();
+  private rootMap=new Map<string,string>();private clientMap=new Map<string,ReturnType<typeof sessionClient>>();
   private summaries=new Map<string,{totals:Totals;modelModes:ModelModes}>();
   private prepared=new WeakMap<UsageEvent,PreparedEvent>();private longSessions=new Set<string>();
   private readonly rates:ReadonlyMap<string,Price>;
@@ -140,8 +140,9 @@ export class Analytics {
   }
   allowed(id:string,scope:Filters['scope']='user') {
     const t=this.threads.get(id);if(!t)return false;
-    if(!this.desktopMap.has(id))this.desktopMap.set(id,isDesktop(t,this.threads));
-    if(!this.desktopMap.get(id))return false;
+    let client=this.clientMap.get(id);
+    if(client===undefined){client=sessionClient(t,this.threads);this.clientMap.set(id,client);}
+    if(client==='unknown'||(client==='cli'&&this.settings.includeCli===false))return false;
     const root=this.threads.get(this.root(id))!;
     return scope==='all'||(scope==='service'?root.kind==='service':root.kind!=='service');
   }

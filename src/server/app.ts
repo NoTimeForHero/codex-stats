@@ -68,7 +68,7 @@ export async function createApp(options:{directory?:string;port?:number;dev?:boo
   app.post('/api/rebuild',async()=>({started:engine.rebuild()}));
   app.post('/api/settings',async request=>{
     let settings;
-    try{settings=validateSettings(request.body);}catch{throw new HttpError(400,'Проверьте папку источника, настройки WSL, часовой пояс и таблицу алиасов.');}
+    try{settings=validateSettings(request.body);}catch{throw new HttpError(400,'Проверьте папку источника, настройки CLI и WSL, часовой пояс и таблицу алиасов.');}
     if(Object.values(settings.aliases).some(id=>!engine.analytics.prices.models.some(m=>m.id===id)))throw new HttpError(400,'Для алиаса выберите модель из таблицы тарифов.');
     engine.updateSettings(settings);return {settings:engine.settings};
   });
