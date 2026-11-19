@@ -1,7 +1,8 @@
 export const tokenFields = ['input', 'cached', 'write', 'output', 'reasoning', 'total'] as const;
 export type TokenField = typeof tokenFields[number];
 export type Tokens = Record<TokenField, number | null>;
-export type Period = 'today' | '7' | '30' | 'all';
+export const periods = ['today', 'week', '7', '30', 'all'] as const;
+export type Period = typeof periods[number];
 export const speedModes = ['standard', 'fast', 'ultrafast', 'other'] as const;
 export type SpeedMode = typeof speedModes[number];
 export type AcceleratedMode = 'fast' | 'ultrafast';
@@ -92,6 +93,7 @@ export interface Breakdown { id: string; name: string; totals: Totals }
 export interface Overview {
   totals: Totals; series: SeriesPoint[]; byModel: Breakdown[]; byProject: Breakdown[];
   bucket: 'hour' | 'day' | 'week' | 'month'; start: number; end: number; days: number;
+  weeklyResetAt?: number | null;
   bestDay: { day: string; cost: string } | null;
   coverage: { unmatchedTotals: number; missingUsage: number; sourceUnknown: number };
 }

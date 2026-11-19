@@ -2,6 +2,7 @@ import { Decimal } from 'decimal.js';
 import { DateTime } from 'luxon';
 import type { Breakdown,Cost,HistoryRow,ModelModes,Overview,Period,Price,PriceSnapshot,SeriesPoint,Settings,Thread,ThreadDetail,Totals,Turn,UsageEvent } from '../shared/types.js';
 import { tokenFields } from '../shared/types.js';
+import { WEEKLY_LIMIT_MINUTES } from './parser.js';
 import { bundledPrices } from './pricing.js';
 import { sessionClient } from './source.js';
 
@@ -49,9 +50,10 @@ export function mergeTotals(a:Totals,b:Totals):Totals {
   t.cost={low:new Money(a.cost.low).add(b.cost.low).toString(),high:new Money(a.cost.high).add(b.cost.high).toString(),priced:a.cost.priced+b.cost.priced,unpriced:a.cost.unpriced+b.cost.unpriced,ranged:a.cost.ranged+b.cost.ranged,unpricedCalls:a.cost.unpricedCalls+b.cost.unpricedCalls};
   t.calls+=b.calls;t.chats+=b.chats;t.incomplete+=b.incomplete;t.models=[...new Set([...a.models,...b.models])];return t;
 }
-export function periodBounds(period:Period,timezone:string,now=Date.now(),first=now) {
+export function periodBounds(period:Period,timezone:string,now=Date.now(),first=now,weeklyStart=now) {
   const end=DateTime.fromMillis(now,{zone:timezone}),today=end.startOf('day');
-  const start=period==='all'?DateTime.fromMillis(Math.min(first,now),{zone:timezone}):period==='today'?today:today.minus({days:Number(period)-1});
+  const start=period==='week'?DateTime.fromMillis(weeklyStart,{zone:timezone}):
+    period==='all'?DateTime.fromMillis(Math.min(first,now),{zone:timezone}):period==='today'?today:today.minus({days:Number(period)-1});
   return {start:start.toMillis(),end:now,days:Math.max(1,Math.round(today.diff(start.startOf('day'),'days').days)+1)};
 }
 export function turnDuration(turns:Turn[],now=Date.now()) {
@@ -110,7 +112,7 @@ export class Analytics {
   private summaries=new Map<string,{totals:Totals;modelModes:ModelModes}>();
   private prepared=new WeakMap<UsageEvent,PreparedEvent>();private longSessions=new Set<string>();
   private readonly rates:ReadonlyMap<string,Price>;
-  constructor(threads:Thread[],events:UsageEvent[],turns:Turn[],public settings:Settings,readonly prices:PriceSnapshot=bundledPrices){
+  constructor(threads:Thread[],events:UsageEvent[],turns:Turn[],public settings:Settings,readonly prices:PriceSnapshot=bundledPrices,readonly weeklyResetAt:number|null=null){
     this.rates=prices===bundledPrices ? bundledRates : indexPrices(prices);
     this.threads=new Map(threads.map(t=>[t.id,t]));this.events=[...events].sort((a,b)=>a.at-b.at);this.turns=turns;
     for(const t of threads){
@@ -171,8 +173,12 @@ export class Analytics {
       (f.archived!=='yes'||!!root?.archived)&&(f.archived!=='no'||!root?.archived);
   }
   overview(period:Period,f:Filters={},now=Date.now()):Overview {
-    const eligible=this.events.filter(e=>this.matchEvent(e,f));
-    const bounds=periodBounds(period,this.settings.timezone,now,eligible[0]?.at??now);
+    const resetsAt=this.weeklyResetAt;
+    const weeklyStart=resetsAt===null?now:resetsAt-WEEKLY_LIMIT_MINUTES*60_000;
+    const weeklyResetAt=resetsAt!==null&&weeklyStart<=now&&now<resetsAt?resetsAt:null;
+    const unavailable=period==='week'&&weeklyResetAt===null;
+    const eligible=unavailable?[]:this.events.filter(e=>this.matchEvent(e,f));
+    const bounds=periodBounds(period,this.settings.timezone,now,eligible[0]?.at??now,weeklyResetAt===null?now:weeklyStart);
     const events=eligible.filter(e=>e.at>=bounds.start&&e.at<=bounds.end);
     const bucket=period==='today'?'hour':bounds.days>730?'month':bounds.days>120?'week':'day';
     const unit=bucket==='hour'?'hours':bucket==='day'?'days':bucket==='week'?'weeks':'months';
@@ -180,8 +186,10 @@ export class Analytics {
     // Iterate calendar boundaries once, then walk sorted usage. No per-event
     // timezone conversion is needed, including 23/25-hour DST days.
     const buckets:{start:number;next:number;key:string;label:string;models:Map<string,Aggregate>}[]=[];
-    for(let d=date(bounds.start).startOf(bucket);d.toMillis()<=bounds.end;d=d.plus({[unit]:1})){
-      buckets.push({start:d.toMillis(),next:d.plus({[unit]:1}).toMillis(),key:d.toISO()!,label:d.toFormat(bucket==='hour'?'HH:mm':bucket==='month'?'LLL yyyy':'dd LLL',{locale:'ru'}),models:new Map()});
+    if(!unavailable){
+      for(let d=date(bounds.start).startOf(bucket);d.toMillis()<=bounds.end;d=d.plus({[unit]:1})){
+        buckets.push({start:d.toMillis(),next:d.plus({[unit]:1}).toMillis(),key:d.toISO()!,label:d.toFormat(bucket==='hour'?'HH:mm':bucket==='month'?'LLL yyyy':'dd LLL',{locale:'ru'}),models:new Map()});
+      }
     }
     const total=new Aggregate(),models=new Map<string,Aggregate>(),projects=new Map<string,{name:string;total:Aggregate}>(),days=new Map<string,Aggregate>();
     let bucketIndex=0,dayEnd=-Infinity,dayKey='';
@@ -203,7 +211,7 @@ export class Analytics {
     const roots=[...this.threads.values()].filter(t=>this.root(t.id)===t.id&&this.allowed(t.id,f.scope)&&(!f.project||f.project===t.projectId)&&
       (f.archived!=='yes'||t.archived)&&(f.archived!=='no'||!t.archived));
     const missing=roots.flatMap(t=>(this.members.get(t.id)||[]).filter(member=>!this.eventMap.get(member.id)?.length));
-    return {...bounds,bucket,totals:total.finish(),series,byModel,byProject,
+    return {...bounds,bucket,totals:total.finish(),series,byModel,byProject,...(period==='week'?{weeklyResetAt}:{}),
       bestDay:mostExpensive?{day:mostExpensive.name,cost:mostExpensive.totals.cost.low}:null,
       coverage:{unmatchedTotals:missing.reduce((n,t)=>n+(t.dbTokens??0),0),missingUsage:new Set(missing.map(t=>this.root(t.id))).size,sourceUnknown:roots.filter(t=>!t.originator).length}};
   }

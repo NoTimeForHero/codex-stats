@@ -4,7 +4,7 @@ import { gzipSync, gunzipSync } from 'node:zlib';
 import type { ImportReport, Settings, SourceReport, Thread, Turn, UsageEvent, WslSource } from '../shared/types.js';
 import { collect, type Progress } from './collector.js';
 import { openIndex } from './db.js';
-import { hash } from './parser.js';
+import { hash, type WeeklyLimitSnapshot } from './parser.js';
 import { discoverWsl, readWslSource, wslPath } from './wsl.js';
 import { mergeSources } from './merge.js';
 
@@ -13,7 +13,7 @@ export interface SourceSpec {
   wsl?: WslSource;
 }
 interface SourceState extends SourceSpec { available: boolean; error: string | null; defaultHome?: boolean; snapshot?: string }
-interface SourceData { threads:Thread[];events:UsageEvent[];turns:Turn[];report:ImportReport|null;remoteThreads:{kind:string;id:string}[] }
+interface SourceData { threads:Thread[];events:UsageEvent[];turns:Turn[];report:ImportReport|null;remoteThreads:{kind:string;id:string}[];weeklyLimit?:WeeklyLimitSnapshot|null }
 interface Registry { revision: number; completedAt: number; durationMs: number; sources: SourceState[]; discoveryError: boolean }
 const windowsSource=(settings:Settings):SourceSpec=>({id:hash(settings.sourcePath),kind:'windows',label:'Windows',path:settings.sourcePath});
 export const wslSource=(source:WslSource):SourceSpec=>({
@@ -49,7 +49,7 @@ export function configuredSources(directory:string,settings:Settings):SourceStat
 function liveData(db:ReturnType<typeof openIndex>):SourceData {
   const rows=<T>(table:string,order:string)=>(db.prepare(`SELECT data FROM ${table} ORDER BY ${order}`).all() as {data:string}[]).map(r=>JSON.parse(r.data) as T);
   const meta=(key:string)=>{const row=db.prepare('SELECT value FROM meta WHERE key=?').get(key) as {value:string}|undefined;return row?JSON.parse(row.value):null;};
-  return {threads:rows<Thread>('threads','id'),events:rows<UsageEvent>('events','at,id'),turns:rows<Turn>('turns','id'),report:meta('report'),remoteThreads:meta('remote_catalog')||[]};
+  return {threads:rows<Thread>('threads','id'),events:rows<UsageEvent>('events','at,id'),turns:rows<Turn>('turns','id'),report:meta('report'),remoteThreads:meta('remote_catalog')||[],weeklyLimit:meta('weekly_limit')};
 }
 function capture(directory:string,source:SourceState):SourceState {
   const db=openIndex(sourceIndex(directory,source));
@@ -137,6 +137,10 @@ export async function collectSources(settings:Settings,directory:string,onProgre
 export function readSources(directory:string,settings:Settings){
   const registry=readRegistry(directory,settings),specs=configuredSources(directory,settings);
   const snapshots=specs.map(source=>{const data=storedData(directory,source);return {...data,label:source.label,source,threads:data.threads.map(t=>({...t,available:source.available&&t.available}))};});
+  let weeklyLimit:WeeklyLimitSnapshot|null=null;
+  for(const snapshot of snapshots){
+    if(snapshot.weeklyLimit && (!weeklyLimit || snapshot.weeklyLimit.observedAt > weeklyLimit.observedAt)) weeklyLimit=snapshot.weeklyLimit;
+  }
   const merged=mergeSources(snapshots);
   const reports=snapshots.flatMap(s=>s.report?[s.report]:[]);
   let report:ImportReport|null=null;
@@ -163,7 +167,7 @@ export function readSources(directory:string,settings:Settings){
       firstEvent:merged.events.length?merged.events.reduce((n,e)=>Math.min(n,e.at),Infinity):null,lastEvent:merged.events.length?merged.events.reduce((n,e)=>Math.max(n,e.at),-Infinity):null,
       sources:sourceReports,duplicates:merged.duplicates};
   }
-  return {...merged,report};
+  return {...merged,report,weeklyLimit};
 }
 
 export function clearSources(directory:string,settings:Settings){

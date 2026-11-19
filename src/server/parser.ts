@@ -2,7 +2,12 @@ import { createHash } from 'node:crypto';
 import type { SpeedMode, Thread, Tokens, Turn, UsageEvent } from '../shared/types.js';
 import { tokenFields } from '../shared/types.js';
 
-export const PARSER_VERSION = 5;
+export const PARSER_VERSION = 6;
+export const WEEKLY_LIMIT_MINUTES = 7 * 24 * 60;
+export interface WeeklyLimitSnapshot {
+  observedAt: number;
+  resetsAt: number | null;
+}
 export const hash = (v: unknown) => createHash('sha256').update(typeof v === 'string' ? v : JSON.stringify(v)).digest('hex').slice(0, 24);
 export function milliseconds(value: unknown): number | null {
   if (typeof value === 'number' && Number.isFinite(value)) return value < 100_000_000_000 ? value * 1000 : value;
@@ -52,6 +57,7 @@ export interface ParserState {
   checkpointRecord: Tokens | null; reset: boolean; events: number;
   forkedFrom: string | null; firstRecordOwner: string | null; lastRecord: Tokens | null;
   counterBase: Tokens; recordBase: Tokens;
+  weeklyLimit?: WeeklyLimitSnapshot;
 }
 export interface ParserSink {
   event(event: UsageEvent): boolean;
@@ -135,6 +141,15 @@ export class RolloutParser {
       return;
     }
     if (e.type === 'event_msg' && p.type === 'token_count') {
+      const limits = p.rate_limits;
+      if (at !== null && limits && (limits.limit_id == null || limits.limit_id === 'codex') &&
+          at >= (s.weeklyLimit?.observedAt ?? -Infinity)) {
+        const window = [limits.primary, limits.secondary].find(window => window?.window_minutes === WEEKLY_LIMIT_MINUTES);
+        const seconds = window?.resets_at;
+        if (seconds === null || (typeof seconds === 'number' && Number.isSafeInteger(seconds) && seconds > 0 && seconds <= 8.64e12)) {
+          s.weeklyLimit = { observedAt: at, resetsAt: seconds === null ? null : seconds * 1000 };
+        }
+      }
       const raw = p.info?.total_token_usage;
       if (!raw) return;
       const current = tokens(raw);

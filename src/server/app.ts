@@ -3,7 +3,7 @@ import fastifyStatic from '@fastify/static';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { DateTime } from 'luxon';
-import type { Period } from '../shared/types.js';
+import { periods, type Period } from '../shared/types.js';
 import type { Filters } from './analytics.js';
 import { validateSettings } from './config.js';
 import { Engine,HttpError } from './engine.js';
@@ -52,7 +52,7 @@ export async function createApp(options:{directory?:string;port?:number;dev?:boo
   });
   app.get('/api/overview',async request=>{
     const q=request.query as Record<string,unknown>,period=q.period||'today';
-    if(typeof period!=='string'||!['today','7','30','all'].includes(period))throw new HttpError(400,'Неизвестный период');
+    if(typeof period!=='string'||!periods.includes(period as Period))throw new HttpError(400,'Неизвестный период');
     return engine.overview(period as Period,parseFilters(q));
   });
   app.get('/api/history',async request=>{

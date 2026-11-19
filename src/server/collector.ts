@@ -230,6 +230,14 @@ export async function collect(sourcePath: string, indexDir: string, onProgress: 
       issues:[...grouped.values()],firstEvent:stats.first,lastEvent:stats.last};
     db.prepare("INSERT OR REPLACE INTO meta VALUES ('report',?)").run(JSON.stringify(report));
     db.prepare("INSERT OR REPLACE INTO meta VALUES ('remote_catalog',?)").run(JSON.stringify(catalog.remoteThreads ?? []));
+    const weeklyLimit = db.prepare(`
+      SELECT json_extract(state, '$.weeklyLimit') AS value
+      FROM files
+      WHERE json_extract(state, '$.weeklyLimit.observedAt') IS NOT NULL
+      ORDER BY json_extract(state, '$.weeklyLimit.observedAt') DESC, path
+      LIMIT 1
+    `).get() as {value:string}|undefined;
+    db.prepare("INSERT OR REPLACE INTO meta VALUES ('weekly_limit',?)").run(weeklyLimit?.value ?? 'null');
     db.exec('COMMIT');return report;
   } catch(e) { db.exec('ROLLBACK');throw e; }
   finally { db.close(); }

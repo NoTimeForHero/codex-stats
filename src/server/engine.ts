@@ -53,8 +53,9 @@ export class Engine {
   }
   private readState(settings:Settings){
       const snapshot=readSources(this.directory,settings);
-      const version=hash({threads:snapshot.threads,events:snapshot.events,turns:snapshot.turns,settings});
-      return {version,analytics:version===this.indexVersion?this.analytics:new Analytics(snapshot.threads,snapshot.events,snapshot.turns,settings,this.analytics.prices),
+      const weeklyResetAt=snapshot.weeklyLimit?.resetsAt??null;
+      const version=hash({threads:snapshot.threads,events:snapshot.events,turns:snapshot.turns,settings,weeklyResetAt});
+      return {version,analytics:version===this.indexVersion?this.analytics:new Analytics(snapshot.threads,snapshot.events,snapshot.turns,settings,this.analytics.prices,weeklyResetAt),
         report:snapshot.report};
   }
   private publish(next:ReturnType<Engine['readState']>){
@@ -64,8 +65,8 @@ export class Engine {
     this.analytics=next.analytics;this.statusValue.dataVersion=version;this.statusValue.report=next.report;
   }
   private applyPrices(prices:PriceSnapshot){
-    const {threads,events,turns}=this.analytics;
-    const analytics=new Analytics([...threads.values()],events,turns,this.settings,prices);
+    const {threads,events,turns,weeklyResetAt}=this.analytics;
+    const analytics=new Analytics([...threads.values()],events,turns,this.settings,prices,weeklyResetAt);
     this.publish({version:this.indexVersion,analytics,report:this.statusValue.report});
   }
   reload(){this.publish(this.readState(this.settings));}
@@ -113,11 +114,11 @@ export class Engine {
     this.pager.clear();this.reload();return this.sync();
   }
   overview(period:Period,filter:Filters){
-    const key=hash({period,filter}),old=this.overviewCache.get(key);
-    if(old&&Date.now()-old.at<10000)return old.value;
-    const value=this.analytics.overview(period,filter);
+    const key=hash({period,filter}),old=this.overviewCache.get(key),now=Date.now();
+    if(old&&now-old.at<10000&&(!old.value.weeklyResetAt||now<old.value.weeklyResetAt))return old.value;
+    const value=this.analytics.overview(period,filter,now);
     if(this.overviewCache.size>64)this.overviewCache.clear();
-    this.overviewCache.set(key,{at:Date.now(),value});return value;
+    this.overviewCache.set(key,{at:now,value});return value;
   }
   history(filter:Filters,cursor?:string){return this.pager.page(filter,()=>this.analytics.history(filter),this.statusValue.report?.revision||0,cursor);}
   async close(){

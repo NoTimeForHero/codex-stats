@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react';
-import type { Breakdown, Overview as OverviewData, Period, Totals } from '../shared/types';
+import { periods, type Breakdown, type Overview as OverviewData, type Period, type Totals } from '../shared/types';
 import type { Config } from './api';
 import { api, query } from './api';
 import { Chart, metricNames, type Metric } from './Chart';
-import { compact, costNote, costValue, dateOnly, exact, palette, usd } from './format';
+import { compact, costNote, costValue, dateOnly, dateTime, exact, palette, usd } from './format';
 import { CostDisplay, Empty, ErrorBox, Loading, Panel } from './ui';
 
 export interface Filters { project: string; model: string; scope: 'user' | 'service' | 'all' }
+const periodLabels: Record<Period, string> = { today: 'Сегодня', week: 'Неделя', '7': '7 дней', '30': '30 дней', all: 'Всё время' };
 export function FilterSelects({ value, change, config }: { value: Filters; change: (next: Filters) => void; config: Config }) {
   return <div className="filter-selects"><label className="select-label"><span>Проект</span><select aria-label="Фильтр проекта" value={value.project} onChange={e => change({ ...value, project: e.target.value })}><option value="">Все проекты</option>{config.options.projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select></label><label className="select-label"><span>Модель</span><select aria-label="Фильтр модели" value={value.model} onChange={e => change({ ...value, model: e.target.value })}><option value="">Все модели</option>{config.options.models.map(m => <option key={m}>{m}</option>)}</select></label><label className="select-label scope-select"><span>Чаты</span><select aria-label="Тип чатов" value={value.scope} onChange={e => change({ ...value, scope: e.target.value as Filters['scope'] })}><option value="user">Пользовательские</option><option value="service">Служебные</option><option value="all">Все записи</option></select></label></div>;
 }
@@ -27,23 +28,34 @@ export function Overview({ config, filters, setFilters, revision, onDay }: { con
   const [period, setPeriod] = useState<Period>('7');
   const [metric, setMetric] = useState<Metric>('cost');
   const [table, setTable] = useState(false);
-  const [data, setData] = useState<OverviewData | null>(null);
+  const [result, setResult] = useState<{ period: Period; data: OverviewData } | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   const [retry, setRetry] = useState(0);
   useEffect(() => {
     const controller = new AbortController(); setLoading(true); setError('');
-    api<OverviewData>(`overview?${query({ period, ...filters })}`, undefined, controller.signal).then(setData).catch(e => { if (!controller.signal.aborted) setError(e.message); }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    api<OverviewData>(`overview?${query({ period, ...filters })}`, undefined, controller.signal)
+      .then(data => { if (!controller.signal.aborted) setResult({ period, data }); })
+      .catch(e => { if (!controller.signal.aborted) setError(e.message); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [period, filters.project, filters.model, filters.scope, revision, retry]);
+  const data = result?.period === period ? result.data : null;
+  const timezone = config.settings.timezone;
+  const weeklyDescription = 'Статистика с начала текущего недельного окна лимита Codex';
   const values = (key: keyof Totals | 'cost') => data?.series.map(point => Object.values(point.models).reduce((n, t) => n + (key === 'cost' ? Number(t.cost.low) : typeof t[key] === 'number' ? t[key] as number : 0), 0)) || [];
   const totals = data?.totals;
   const bucketNames = { hour: 'По часам', day: 'По дням', week: 'По неделям', month: 'По месяцам' };
   return <div className="view-content">
-    <section className="filter-panel"><div className="segmented periods" aria-label="Период">{([['today', 'Сегодня'], ['7', '7 дней'], ['30', '30 дней'], ['all', 'Всё время']] as const).map(([id, label]) => <button key={id} className={period === id ? 'selected' : ''} aria-pressed={period === id} onClick={() => setPeriod(id)}>{label}</button>)}</div><FilterSelects value={filters} change={setFilters} config={config} /></section>
+    <section className="filter-panel"><div className="segmented periods" aria-label="Период">{periods.map(id => <button key={id} className={period === id ? 'selected' : ''} aria-pressed={period === id} onClick={() => setPeriod(id)}>{periodLabels[id]}</button>)}</div><FilterSelects value={filters} change={setFilters} config={config} /></section>
     {error && <ErrorBox message={error} retry={() => setRetry(n => n + 1)} />}
-    {!data ? <Loading /> : <div className={loading ? 'data-content updating' : 'data-content'} aria-busy={loading}>
-      <div className="section-kicker"><span>{dateOnly(data.start, config.settings.timezone)} — {dateOnly(data.end, config.settings.timezone)}</span><span>{loading ? 'Обновляем…' : `${exact(totals!.calls)} ответов модели`} <span className="dot-separator">·</span> {config.settings.timezone}</span></div>
+    {!data ? !error && <Loading /> : <div className={loading ? 'data-content updating' : 'data-content'} aria-busy={loading}>
+      <div className="section-kicker"><span>{period === 'week'
+        ? data.weeklyResetAt === null ? weeklyDescription : `${weeklyDescription} · расчётное начало ${dateTime(data.start, timezone, true)}`
+        : `${dateOnly(data.start, timezone)} — ${dateOnly(data.end, timezone)}`}</span>{data.weeklyResetAt !== null && <span>{loading ? 'Обновляем…' : `${exact(totals!.calls)} ответов модели`} <span className="dot-separator">·</span> {timezone}</span>}</div>
+      {data.weeklyResetAt === null ? <section className="panel">
+        <Empty title="Граница текущего окна пока неизвестна">Статистика появится, когда в журналах Codex будет время следующего недельного сброса.</Empty>
+      </section> : <>
       <div className="stats-grid">
         <section className="stat-card featured"><div className="stat-label"><span>Оценка по тарифам API</span><span className="pill">USD · по режимам</span></div><CostDisplay totals={totals!} large /><p className="subscription-note">Эквивалент API, а не списание по подписке</p><div className="cost-secondary"><div><span>В среднем за день</span><strong>{totals!.cost.priced ? usd(Number(totals!.cost.low) / data.days) : '—'}</strong></div><div><span>Самый дорогой день</span><strong>{data.bestDay && totals!.cost.priced ? usd(data.bestDay.cost) : '—'}{data.bestDay && <small>{data.bestDay.day.split('-').reverse().slice(0, 2).join('.')}</small>}</strong></div></div><Sparkline values={values('cost')} /></section>
         {([
@@ -62,6 +74,7 @@ export function Overview({ config, filters, setFilters, revision, onDay }: { con
         <div className="chart-footnote"><span>{metric === 'cost' ? 'Столбцы показывают нижнюю границу оценки. Диапазон и неполные тарифы — в подсказках.' : 'Кэш входит во вход, reasoning — в выход. Подкатегории не прибавляются повторно.'}</span><span>{config.prices.liteLlmUpdatedAt === undefined ? `Снимок цен от ${config.prices.verifiedAt}` : `Последнее добавление тарифа · ${dateOnly(config.prices.liteLlmUpdatedAt, config.settings.timezone)}`}</span></div>
       </Panel>
       <div className="two-columns"><BreakdownPanel title="По моделям" rows={data.byModel} metric={metric} onFilter={model => setFilters({ ...filters, model })} /><BreakdownPanel title="По проектам" rows={data.byProject} metric={metric} onFilter={project => setFilters({ ...filters, project })} /></div>
+      </>}
     </div>}
   </div>;
 }
