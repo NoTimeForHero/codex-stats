@@ -18,7 +18,7 @@ using Microsoft.Web.WebView2.WinForms;
 [assembly: System.Reflection.AssemblyDescription("Локальная статистика Codex GUI для Windows и WSL")]
 [assembly: System.Reflection.AssemblyCompany("Codex Stats")]
 [assembly: System.Reflection.AssemblyProduct("Codex Stats")]
-[assembly: System.Reflection.AssemblyVersion("0.2.0.0")]
+[assembly: System.Reflection.AssemblyVersion("0.3.0.0")]
 
 namespace CodexStats.Desktop
 {
@@ -132,6 +132,11 @@ namespace CodexStats.Desktop
         private CancellationTokenSource runCancel;
         private NamedPipeServerStream pipe;
         private Task runTask, updateTask;
+        private Task updateOperation;
+        private Version runningVersion;
+        private UpdateRelease releaseOffer;
+        private string updatePhase, updateResult, updateError;
+        private bool updatesClient;
         private System.Threading.Timer shutdownWatchdog;
         public bool RestartRequested { get; private set; }
         public DesktopContext(string home, string pipeName, NodeEnvironment node, LauncherLog log)
@@ -229,6 +234,7 @@ namespace CodexStats.Desktop
         {
             if (closing || runActive) return;
             runActive = true;
+            updatesClient = false;
             runCancel = new CancellationTokenSource();
             CancellationToken cancel = runCancel.Token;
             Exception failure = null;
@@ -246,8 +252,11 @@ namespace CodexStats.Desktop
                         cancel.ThrowIfCancellationRequested();
                         updater.Confirm(candidate);
                         log.Write("dashboard-ready", serverOrigin);
+                        runningVersion = candidate.Version;
+                        updatePhase = updateResult = updateError = null;
+                        releaseOffer = null;
                         MonitorServer(server.Completion, cancel);
-                        updateTask = CheckForUpdates(candidate.Version, cancel);
+                        updateTask = CheckForUpdates(cancel);
                         return;
                     }
                     catch (Exception e)
@@ -336,35 +345,142 @@ namespace CodexStats.Desktop
                 await Tasks.Timeout(failed.Completion, TimeSpan.FromSeconds(5), CancellationToken.None, "Не удалось завершить локальный сервер предыдущей попытки.");
             }
         }
-        private async Task CheckForUpdates(Version running, CancellationToken cancel)
+        private async Task CheckForUpdates(CancellationToken cancel)
         {
             try
             {
                 while (!closing)
                 {
                     cancel.ThrowIfCancellationRequested();
-                    ShowUpdateNotice(running);
-                    await Task.Delay(updater.TimeUntilCheck, cancel);
-                    try { await updater.Check(running, cancel); }
-                    catch (Exception e) { if (!cancel.IsCancellationRequested) log.Write("update-check-error", e.Message); }
+                    PublishUpdateStatus();
+                    TimeSpan delay = updater.TimeUntilCheck;
+                    if (delay > TimeSpan.Zero) await Task.Delay(delay, cancel);
+                    else if (updatePhase != null) await updateOperation;
+                    else
+                    {
+                        updateOperation = RunUpdate("checking", () => FindUpdate(false, cancel), cancel);
+                        await updateOperation;
+                    }
                 }
             }
             catch (OperationCanceledException) { }
         }
-        private void ShowUpdateNotice(Version running)
+        private async Task FindUpdate(bool manual, CancellationToken cancel)
         {
-            Version available = updater.Available(running);
+            releaseOffer = await updater.Check(runningVersion, manual, cancel);
+            updateResult = "current";
+        }
+
+        private async Task RunUpdate(string phase, Func<Task> operation, CancellationToken cancel)
+        {
+            updatePhase = phase;
+            updateError = null;
+            PublishUpdateStatus();
+            try { await operation(); }
+            catch (Exception e)
+            {
+                if (!cancel.IsCancellationRequested)
+                {
+                    string action = phase == "checking" ? "check" : phase == "downloading" ? "download" : "decline";
+                    string detail = String.Join(" → ", ErrorMessages(e));
+                    log.Write("update-" + action + "-error", detail);
+                    updateError = e is OperationCanceledException ? "Сервер обновлений не ответил вовремя." : detail;
+                }
+            }
+            finally
+            {
+                updatePhase = null;
+                if (!cancel.IsCancellationRequested) PublishUpdateStatus();
+            }
+        }
+
+        private static IEnumerable<string> ErrorMessages(Exception error)
+        {
+            for (; error != null; error = error.InnerException) yield return error.Message;
+        }
+
+        private void PublishUpdateStatus()
+        {
+            if (closing || runningVersion == null) return;
+            Version available = updater.Available(runningVersion);
             Version rolledBack = updater.RolledBackVersion;
             bool needsLauncher = available != null && updater.NeedsNewLauncher(available);
-            if (available != null)
+            bool showNativeAction = available != null && !updatesClient;
+            if (showNativeAction)
             {
                 updateLabel.Text = needsLauncher ? "Для Codex Stats " + available + " нужна новая оболочка" : "Обновление Codex Stats " + available + " готово";
                 updateButton.Text = needsLauncher ? "Открыть релиз" : "Перезапустить";
                 updateButton.Tag = needsLauncher;
             }
             else if (rolledBack != null) updateLabel.Text = "Не удалось запустить версию " + rolledBack + ". Открыта рабочая версия.";
-            updateButton.Visible = available != null;
-            updateBar.Visible = available != null || rolledBack != null;
+            updateButton.Visible = showNativeAction;
+            updateBar.Visible = showNativeAction || rolledBack != null;
+
+            UpdateRelease offer = releaseOffer;
+            bool showOffer = offer != null && (available == null || offer.Version.CompareTo(available) > 0);
+            Version version = showOffer ? offer.Version : available;
+            string status = updatePhase ?? (showOffer ? updater.IsRejected(offer.Version) ? "rejected" : "available" :
+                available != null ? needsLauncher ? "launcher-required" : "ready" : updateResult ?? "idle");
+            PostDashboardMessage(new { type = "updates-status", status,
+                version = version == null ? null : version.ToString(), notes = showOffer ? offer.Notes : null, error = updateError });
+        }
+
+        private void PostDashboardMessage(object message)
+        {
+            if (!closing && web.CoreWebView2 != null && web.Source != null && IsServerUrl(web.Source.AbsoluteUri))
+                web.CoreWebView2.PostWebMessageAsJson(Json.Write(message));
+        }
+
+        private async Task HandleUpdateMessage(string type)
+        {
+            if (type == "updates-status")
+            {
+                updatesClient = true;
+                PublishUpdateStatus();
+                return;
+            }
+            if (runningVersion == null) return;
+            if (type == "updates-log")
+            {
+                try { PostDashboardMessage(new { type, entries = await Task.Run(() => log.ReadUpdates()) }); }
+                catch (Exception e) { PostDashboardMessage(new { type, error = e.Message }); }
+                return;
+            }
+            if (updatePhase != null) { PublishUpdateStatus(); return; }
+            CancellationToken cancel = runCancel.Token;
+            UpdateRelease offer = releaseOffer;
+            Version pending = updater.Available(runningVersion);
+            bool hasOffer = offer != null && (pending == null || offer.Version.CompareTo(pending) > 0);
+            switch (type)
+            {
+                case "updates-check":
+                    updateOperation = RunUpdate("checking", () => FindUpdate(true, cancel), cancel);
+                    break;
+                case "updates-install":
+                    if (!hasOffer || updater.IsRejected(offer.Version)) { PublishUpdateStatus(); return; }
+                    updateOperation = RunUpdate("downloading", () => updater.Stage(offer, cancel), cancel);
+                    break;
+                case "updates-decline":
+                    if (!hasOffer || updater.IsRejected(offer.Version)) return;
+                    updateOperation = RunUpdate("declining", () =>
+                    {
+                        updater.Decline(offer);
+                        releaseOffer = null;
+                        updateResult = "declined";
+                        return Task.FromResult(true);
+                    }, cancel);
+                    break;
+                case "updates-restart":
+                    if (!hasOffer && pending != null && !updater.NeedsNewLauncher(pending))
+                    { RestartRequested = true; form.Close(); }
+                    return;
+                case "updates-open-release":
+                    if (!hasOffer && pending != null && updater.NeedsNewLauncher(pending))
+                        OpenExternal(offer != null && offer.Version == pending ? offer.Page.AbsoluteUri : ReleaseUpdater.ReleasesPage);
+                    return;
+                default: return;
+            }
+            await updateOperation;
         }
         private void UpdateButtonClicked(object sender, EventArgs e)
         {
@@ -396,6 +512,7 @@ namespace CodexStats.Desktop
         {
             log.Write("startup-error", error.ToString());
             updateBar.Hide();
+            runningVersion = null;
             if (runCancel != null) runCancel.Cancel();
             if (job != null) { job.Dispose(); job = null; }
             if (closing) return;
@@ -426,14 +543,15 @@ namespace CodexStats.Desktop
         {
             if (closing) return;
             bool fromSplash = String.Equals(e.Source, LoadingUrl, StringComparison.Ordinal);
-            if (!fromSplash && (dashboardReady == null || !IsServerUrl(e.Source))) return;
+            if (!fromSplash && !IsServerUrl(e.Source)) return;
             try
             {
                 Dictionary<string, object> message = Json.Read(e.WebMessageAsJson);
                 string type = Json.Text(message, "type");
                 if (!fromSplash)
                 {
-                    if (type == "dashboard-ready") dashboardReady.TrySetResult(true);
+                    if (type == "dashboard-ready" && dashboardReady != null) dashboardReady.TrySetResult(true);
+                    else if (type.StartsWith("updates-", StringComparison.Ordinal)) await HandleUpdateMessage(type);
                     return;
                 }
                 if (type == "loading-ready") { if (splashReady != null) splashReady.TrySetResult(true); }
@@ -441,6 +559,7 @@ namespace CodexStats.Desktop
                 else if (type == "logs") { if (File.Exists(log.PathName)) Process.Start(new ProcessStartInfo("notepad.exe", OwnedProcess.Quote(log.PathName)) { UseShellExecute = false }); }
                 else if (type == "retry" && !runActive)
                 {
+                    if (updateOperation != null) await updateOperation;
                     if (server != null) { server.Dispose(); server = null; }
                     if (runCancel != null) runCancel.Dispose();
                     runTask = Run(); await runTask;
@@ -487,6 +606,7 @@ namespace CodexStats.Desktop
                 log.Write("shutdown", "owned job closed");
                 if (runTask != null) { try { await Tasks.Timeout(Complete(runTask), TimeSpan.FromSeconds(3), CancellationToken.None, "shutdown"); } catch { } }
                 if (updateTask != null) { try { await Tasks.Timeout(Complete(updateTask), TimeSpan.FromSeconds(3), CancellationToken.None, "shutdown"); } catch { } }
+                if (updateOperation != null) { try { await Tasks.Timeout(Complete(updateOperation), TimeSpan.FromSeconds(3), CancellationToken.None, "shutdown"); } catch { } }
             }
             catch (Exception e) { log.Write("shutdown-error", e.ToString()); }
             finally

@@ -2,7 +2,7 @@
 param(
     [switch]$SkipBuild,
     [ValidatePattern('\A(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})\z')]
-    [string]$MinLauncherVersion = '0.2.0'
+    [string]$MinLauncherVersion = '0.3.0'
 )
 
 $ErrorActionPreference = 'Stop'

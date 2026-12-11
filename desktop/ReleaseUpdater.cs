@@ -23,6 +23,19 @@ namespace CodexStats.Desktop
         { Directory = directory; Version = version; Downloaded = downloaded; Trial = trial; }
     }
 
+    internal sealed class UpdateRelease
+    {
+        public readonly Version Version;
+        public readonly string Notes, Digest;
+        public readonly Uri Archive, Page;
+        public readonly long Size;
+
+        public UpdateRelease(Version version, string notes, string digest, Uri archive, Uri page, long size)
+        {
+            Version = version; Notes = notes; Digest = digest; Archive = archive; Page = page; Size = size;
+        }
+    }
+
     internal sealed class ReleaseUpdater
     {
         private const string Repository = "NoTimeForHero/codex-stats";
@@ -40,7 +53,7 @@ namespace CodexStats.Desktop
 
         private sealed class State
         {
-            public Version Active, Previous, Pending, Trial, Rejected;
+            public Version Active, Previous, Pending, Trial, Rejected, Declined;
             public DateTime LastCheckUtc;
             public State Copy() { return (State)MemberwiseClone(); }
         }
@@ -131,21 +144,46 @@ namespace CodexStats.Desktop
             }
         }
 
-        public async Task Check(Version running, CancellationToken cancel, HttpMessageHandler handler = null)
+        public bool IsRejected(Version version)
         {
-            if (TimeUntilCheck > TimeSpan.Zero) return;
+            return !IsNewer(version, state.Rejected);
+        }
+
+        public void Decline(UpdateRelease release)
+        {
+            State next = state.Copy();
+            next.Declined = release.Version;
+            Save(next);
+            log.Write("update-declined", release.Version.ToString());
+        }
+
+        public async Task<UpdateRelease> Check(Version running, bool manual, CancellationToken cancel, HttpMessageHandler handler = null)
+        {
+            if (!manual && TimeUntilCheck > TimeSpan.Zero) return null;
             cancel.ThrowIfCancellationRequested();
             State checking = state.Copy();
             checking.LastCheckUtc = DateTime.UtcNow;
             try { Save(checking); }
             catch { state.LastCheckUtc = checking.LastCheckUtc; throw; }
-            Version floor = new[] { running, state.Active, state.Previous, state.Pending, state.Rejected }.Max();
+            Version floor = new[] { running, state.Active, state.Previous, state.Pending }.Max();
+            Version rejected = manual ? null : state.Rejected, declined = manual ? null : state.Declined;
+            log.Write("update-check", manual ? "Ручная проверка GitHub" : "Фоновая проверка GitHub");
+            UpdateRelease release = await Task.Run(() => FindRelease(floor, rejected, declined, cancel, handler), cancel);
+            log.Write("update-check-result", release == null ? "Нового выпуска для установки нет." : "Выпуск " + release.Version);
+            return release;
+        }
+
+        public async Task Stage(UpdateRelease release, CancellationToken cancel, HttpMessageHandler handler = null)
+        {
+            cancel.ThrowIfCancellationRequested();
+            if (IsRejected(release.Version)) throw new InvalidOperationException("Эта версия ранее не запустилась.");
             string staging = Path.Combine(packages, ".staging-" + Guid.NewGuid().ToString("N"));
+            Version version = release.Version;
+            log.Write("update-download", version.ToString());
             try
             {
-                Version version = await Task.Run(() => Download(floor, staging, cancel, handler), cancel);
+                await Task.Run(() => Download(release, staging, cancel, handler), cancel);
                 cancel.ThrowIfCancellationRequested();
-                if (version == null) return;
                 string target = PackagePath(version);
                 if (Directory.Exists(target)) RuntimeInstaller.RemoveOwned(packages, target);
                 Directory.Move(Path.Combine(staging, "app"), target);
@@ -157,22 +195,25 @@ namespace CodexStats.Desktop
             finally { RemoveUnused(staging); }
         }
 
-        private static async Task<Version> Download(Version floor, string staging, CancellationToken cancel, HttpMessageHandler handler)
+        private static HttpClient CreateClient(HttpMessageHandler handler)
         {
-            using (CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel))
-            using (HttpClient client = new HttpClient(handler ?? new HttpClientHandler { AllowAutoRedirect = false }, handler == null))
+            HttpClient client = new HttpClient(handler ?? new HttpClientHandler { AllowAutoRedirect = false }, handler == null);
+            client.Timeout = TimeSpan.FromSeconds(20);
+            client.MaxResponseContentBufferSize = 1024 * 1024;
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("CodexStats-Desktop");
+            return client;
+        }
+
+        private static async Task<UpdateRelease> FindRelease(Version floor, Version rejected, Version declined, CancellationToken cancel, HttpMessageHandler handler)
+        {
+            using (HttpClient client = CreateClient(handler))
             {
-                timeout.CancelAfter(TimeSpan.FromMinutes(2));
-                client.Timeout = TimeSpan.FromSeconds(20);
-                client.MaxResponseContentBufferSize = 1024 * 1024;
-                client.DefaultRequestHeaders.UserAgent.ParseAdd("CodexStats-Desktop");
-                CancellationToken token = timeout.Token;
                 Dictionary<string, object> release;
                 using (HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, LatestApi))
                 {
                     request.Headers.Accept.ParseAdd("application/vnd.github+json");
                     request.Headers.Add("X-GitHub-Api-Version", "2022-11-28");
-                    using (HttpResponseMessage response = await client.SendAsync(request, token))
+                    using (HttpResponseMessage response = await client.SendAsync(request, cancel))
                     {
                         if (response.StatusCode == HttpStatusCode.NotFound) return null;
                         response.EnsureSuccessStatusCode();
@@ -182,7 +223,8 @@ namespace CodexStats.Desktop
 
                 string tag = Json.Text(release, "tag_name");
                 Version version = ParseVersion(tag.StartsWith("v", StringComparison.Ordinal) ? tag.Substring(1) : tag);
-                if (!IsNewer(version, floor) || Json.Text(release, "draft") == "True" || Json.Text(release, "prerelease") == "True") return null;
+                if (!IsNewer(version, floor) || !IsNewer(version, rejected) || version == declined ||
+                    Json.Text(release, "draft") == "True" || Json.Text(release, "prerelease") == "True") return null;
                 string name = "CodexStats-" + version + "-win-x64.zip";
                 object value;
                 IEnumerable assets = release.TryGetValue("assets", out value) ? value as IEnumerable : null;
@@ -193,17 +235,29 @@ namespace CodexStats.Desktop
                 if (asset == null || !Regex.IsMatch(digest, @"\Asha256:[a-fA-F0-9]{64}\z") ||
                     !Int64.TryParse(Json.Text(asset, "size"), NumberStyles.None, CultureInfo.InvariantCulture, out size) || size <= 0 || size > MaxArchiveBytes)
                     throw new InvalidDataException("Для релиза " + tag + " отсутствует подходящий ZIP с метаданными SHA-256.");
-                string url = "https://github.com/" + Repository + "/releases/download/" + tag + "/" + name;
+                string releases = "https://github.com/" + Repository + "/releases/";
+                string url = releases + "download/" + tag + "/" + name;
                 if (!String.Equals(url, Json.Text(asset, "browser_download_url"), StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("Некорректный адрес ZIP релиза.");
+                string notes = Json.Text(release, "body").Trim();
+                if (notes.Length > 1500) notes = notes.Substring(0, 1500) + "…";
+                return new UpdateRelease(version, notes, digest.Substring(7), new Uri(url), new Uri(releases + "tag/" + tag), size);
+            }
+        }
 
+        private static async Task Download(UpdateRelease release, string staging, CancellationToken cancel, HttpMessageHandler handler)
+        {
+            using (CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel))
+            using (HttpClient client = CreateClient(handler))
+            {
+                timeout.CancelAfter(TimeSpan.FromMinutes(2));
+                CancellationToken token = timeout.Token;
                 Directory.CreateDirectory(staging);
                 string zip = Path.Combine(staging, "release.zip");
-                await DownloadArchive(client, new Uri(url), zip, size, token);
-                if (!String.Equals(RuntimeInstaller.HashFile(zip), digest.Substring(7), StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("SHA-256 ZIP не совпадает с данными GitHub.");
+                await DownloadArchive(client, release.Archive, zip, release.Size, token);
+                if (!String.Equals(RuntimeInstaller.HashFile(zip), release.Digest, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("SHA-256 ZIP не совпадает с данными GitHub.");
                 string app = Path.Combine(staging, "app");
                 ExtractPackage(zip, app, token);
-                RuntimeInstaller.VerifyPackage(app, ValidateManifest(app, version), token);
-                return version;
+                RuntimeInstaller.VerifyPackage(app, ValidateManifest(app, release.Version), token);
             }
         }
 
@@ -326,6 +380,7 @@ namespace CodexStats.Desktop
                 DateTime.TryParseExact(Json.Text(saved, "lastCheckUtc"), "o", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out checkedAt);
                 return new State { Active = ParseVersion(Json.Text(saved, "active")), Previous = ParseVersion(Json.Text(saved, "previous")),
                     Pending = ParseVersion(Json.Text(saved, "pending")), Trial = ParseVersion(Json.Text(saved, "trial")), Rejected = ParseVersion(Json.Text(saved, "rejected")),
+                    Declined = ParseVersion(Json.Text(saved, "declined")),
                     LastCheckUtc = checkedAt.ToUniversalTime() };
             }
             catch (Exception e) { log.Write("update-state-error", e.Message); return new State(); }
@@ -336,7 +391,8 @@ namespace CodexStats.Desktop
             Directory.CreateDirectory(root);
             string temp = statePath + ".tmp";
             byte[] bytes = Encoding.UTF8.GetBytes(Json.Write(new { active = VersionText(next.Active), previous = VersionText(next.Previous),
-                pending = VersionText(next.Pending), trial = VersionText(next.Trial), rejected = VersionText(next.Rejected), lastCheckUtc = next.LastCheckUtc.ToString("o") }));
+                pending = VersionText(next.Pending), trial = VersionText(next.Trial), rejected = VersionText(next.Rejected),
+                declined = VersionText(next.Declined), lastCheckUtc = next.LastCheckUtc.ToString("o") }));
             using (FileStream stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
             { stream.Write(bytes, 0, bytes.Length); stream.Flush(true); }
             if (File.Exists(statePath)) File.Replace(temp, statePath, null);

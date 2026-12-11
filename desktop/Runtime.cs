@@ -38,6 +38,31 @@ namespace CodexStats.Desktop
             }
             catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
+
+        public object[] ReadUpdates()
+        {
+            Queue<object> entries = new Queue<object>();
+            lock (gate)
+            {
+                foreach (string path in new[] { PathName + ".1", PathName })
+                {
+                    if (!File.Exists(path)) continue;
+                    foreach (string line in File.ReadLines(path, Encoding.UTF8))
+                    {
+                        if (!line.Contains("\"stage\":\"update-")) continue;
+                        Dictionary<string, object> entry;
+                        try { entry = Json.Read(line); }
+                        catch (ArgumentException) { continue; }
+                        catch (InvalidOperationException) { continue; }
+                        string stage = Json.Text(entry, "stage");
+                        if (!stage.StartsWith("update-", StringComparison.Ordinal)) continue;
+                        if (entries.Count == 100) entries.Dequeue();
+                        entries.Enqueue(new { at = Json.Text(entry, "at"), stage, detail = Json.Text(entry, "detail") });
+                    }
+                }
+            }
+            return entries.Reverse().ToArray();
+        }
     }
     internal sealed class NodeEnvironment
     {

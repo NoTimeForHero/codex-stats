@@ -85,3 +85,34 @@ select option{color:#d0cfdf;background:#181922}
   justify-content: flex-end;
   gap: 8px;
 }
+
+.update-controls, .update-result {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+}
+
+.update-log-link { text-decoration: underline; text-underline-offset: 3px; }
+.update-notes { white-space: pre-wrap; overflow-wrap: anywhere; }
+.update-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.update-notice { justify-content: space-between; margin-bottom: 20px; }
+
+.update-log-dialog {
+  width: min(660px, calc(100% - 32px));
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: #181923;
+  color: inherit;
+}
+
+.update-log-dialog::backdrop { background: #080910b8; }
+.update-log-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; }
+.update-log-entries { list-style: none; padding: 0; margin: 0; max-height: 55dvh; overflow: auto; }
+.update-log-entries:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.update-log-entries li { padding: 12px 10px; border-top: 1px solid var(--border); }
+.update-log-entries p { margin-top: 6px; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.update-log-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; color: var(--muted); font-size: 12px; }
+.update-log-error strong { color: #ff9a9f; }
