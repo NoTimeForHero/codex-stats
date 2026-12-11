@@ -8,7 +8,7 @@
 
 ### Окно Windows
 
-Распакуйте весь `CodexStats-0.1.0-win-x64.zip` и откройте **`CodexStats.exe`**. Соседние DLL, папки `app`, `splash` и `licenses` должны оставаться рядом с EXE.
+Скачайте ZIP для Windows x64, распакуйте его целиком и откройте **`CodexStats.exe`**. Соседние DLL, папки `app`, `splash` и `licenses` должны оставаться рядом с EXE. [Последний релиз на GitHub](https://github.com/NoTimeForHero/codex-stats/releases/latest)
 
 Нужны Windows x64, **Node.js 24 или новее (x64) с npm**, **.NET Framework 4.8** и **Microsoft Edge WebView2 Evergreen Runtime**. Лаунчер проверяет Node/npm и WebView2 перед появлением окна; при ошибке показывает MessageBox. Node можно установить с [nodejs.org](https://nodejs.org/), WebView2 — с [сайта Microsoft](https://developer.microsoft.com/microsoft-edge/webview2/).
 
@@ -113,7 +113,7 @@ npm.cmd ci
 npm.cmd run desktop:package
 ```
 
-`scripts/build-desktop.ps1` собирает веб-интерфейс, сервер и C#-оболочку штатным `csc.exe`. Скрипт скачивает в `.local/desktop-sdk` закреплённый WebView2 SDK **1.0.4258.31** из NuGet и проверяет SHA-256. Отдельные .NET SDK, Visual Studio и Rust не нужны. `scripts/package-desktop.ps1` формирует `dist/desktop/CodexStats.exe` с соседними файлами и `dist/CodexStats-0.1.0-win-x64.zip`.
+`scripts/build-desktop.ps1` собирает веб-интерфейс, сервер и C#-оболочку штатным `csc.exe`. Скрипт скачивает в `.local/desktop-sdk` закреплённый WebView2 SDK **1.0.4258.31** из NuGet и проверяет SHA-256. Отдельные .NET SDK, Visual Studio и Rust не нужны. `scripts/package-desktop.ps1` формирует `dist/desktop/CodexStats.exe` с соседними файлами и `dist/CodexStats-X.Y.Z-win-x64.zip`, где `X.Y.Z` соответствует версии desktop-пакета.
 
 Для раздельных этапов: `npm.cmd run desktop:build`, затем `powershell.exe -NoProfile -File scripts/package-desktop.ps1 -SkipBuild`. Пакет содержит скомпилированные файлы, manifests/lockfile и лицензии; `node_modules` и исходники в него не входят. Измеренный пакет — около **2,31 MiB** после распаковки и **0,82 MiB** в ZIP; установленный runtime, Node.js и общий WebView2 Runtime в эти размеры не включены.
 
