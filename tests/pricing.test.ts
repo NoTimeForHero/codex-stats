@@ -94,6 +94,36 @@ it('uses the bundled prices when the saved snapshot is unreadable and the downlo
   } finally { catalog.close(); }
 });
 
+it('shares a manual check with the daily timer and schedules the next check from that attempt', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  vi.setSystemTime(new Date('2026-11-17T10:00:00Z'));
+  const manualDownload = Promise.withResolvers<Response>();
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(Response.json({ [firstModel]: rate }))
+    .mockReturnValueOnce(manualDownload.promise)
+    .mockResolvedValueOnce(Response.json({}));
+  vi.stubGlobal('fetch', fetchMock);
+  const catalog = new PriceCatalog(temp()), publish = vi.fn();
+  try {
+    catalog.start(publish);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(day / 2);
+
+    const manual = catalog.refresh(publish);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(day / 2);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    manualDownload.resolve(Response.json({ [secondModel]: rate }));
+    await expect(manual).resolves.toBe(true);
+    expect(publish).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(day / 2 - 1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  } finally { catalog.close(); }
+});
+
 it('migrates the old price cache and adds missing tiers without overwriting saved rates', async () => {
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
   vi.setSystemTime(new Date('2026-11-18T10:00:00Z'));
@@ -134,6 +164,35 @@ it('migrates the old price cache and adds missing tiers without overwriting save
     await vi.advanceTimersByTimeAsync(day);
     expect(find()?.accelerated?.fast?.input).toBe(4);
   } finally { catalog.close(); }
+});
+
+it('refreshes tariffs on demand and distinguishes additions, no additions, and download failure', async () => {
+  vi.stubGlobal('fetch', vi.fn()
+    .mockResolvedValueOnce(Response.json({ [firstModel]: rate }))
+    .mockResolvedValueOnce(Response.json({ [firstModel]: rate }))
+    .mockRejectedValueOnce(new Error('offline')));
+  const dir = temp();
+  const { app } = await createApp({ directory: dir, autoStart: false, serveClient: false });
+  const headers = { host: '127.0.0.1:3210' };
+  const refresh = () => app.inject({ url: '/api/prices/refresh', method: 'POST', headers, payload: {} });
+  const getPrices = async () => (await app.inject({ url: '/api/config', headers })).json().prices;
+  try {
+    const added = await refresh();
+    expect(added.statusCode).toBe(200);
+    expect(added.json()).toEqual({ changed: true });
+    const prices = await getPrices();
+    expect(prices.models.at(-1)).toMatchObject({ id: firstModel, input: 2 });
+    expect(new PriceCatalog(dir).snapshot).toEqual(prices);
+
+    const unchanged = await refresh();
+    expect(unchanged.statusCode).toBe(200);
+    expect(unchanged.json()).toEqual({ changed: false });
+    expect(await getPrices()).toEqual(prices);
+
+    const failed = await refresh();
+    expect(failed.statusCode).toBe(503);
+    expect(await getPrices()).toEqual(prices);
+  } finally { await app.close(); }
 });
 
 it('serves the bundled snapshot while a check is pending and applies the new rates to indexed usage', async () => {

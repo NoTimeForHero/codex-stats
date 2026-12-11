@@ -65,6 +65,7 @@ export async function createApp(options:{directory?:string;port?:number;dev?:boo
     const detail=engine.analytics.detail(id);if(!detail)throw new HttpError(404,'Чат не найден в локальной истории.');return detail;
   });
   app.post('/api/sync',async()=>({started:engine.sync()}));
+  app.post('/api/prices/refresh',async()=>engine.refreshPrices());
   app.post('/api/rebuild',async()=>({started:engine.rebuild()}));
   app.post('/api/settings',async request=>{
     let settings;

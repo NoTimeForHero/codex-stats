@@ -64,7 +64,7 @@ export class Engine {
     this.indexVersion=next.version;
     this.analytics=next.analytics;this.statusValue.dataVersion=version;this.statusValue.report=next.report;
   }
-  private applyPrices(prices:PriceSnapshot){
+  private applyPrices=(prices:PriceSnapshot)=>{
     const {threads,events,turns,weeklyResetAt}=this.analytics;
     const analytics=new Analytics([...threads.values()],events,turns,this.settings,prices,weeklyResetAt);
     this.publish({version:this.indexVersion,analytics,report:this.statusValue.report});
@@ -72,7 +72,7 @@ export class Engine {
   reload(){this.publish(this.readState(this.settings));}
   status(){this.seen=Date.now();return structuredClone(this.statusValue);}
   start(){
-    this.priceCatalog.start(prices=>this.applyPrices(prices));
+    this.priceCatalog.start(this.applyPrices);
     this.sync();
     this.timer=setInterval(()=>{if(Date.now()-this.seen<60000)this.sync();},15000);
     this.timer.unref();
@@ -112,6 +112,10 @@ export class Engine {
     if(this.worker)throw new HttpError(409,'Дождитесь завершения текущего импорта.');
     clearSources(this.directory,this.settings);
     this.pager.clear();this.reload();return this.sync();
+  }
+  async refreshPrices(){
+    try{return {changed:await this.priceCatalog.refresh(this.applyPrices)};}
+    catch{throw new HttpError(503,'Не удалось обновить тарифы из LiteLLM. Повторите попытку.');}
   }
   overview(period:Period,filter:Filters){
     const key=hash({period,filter}),old=this.overviewCache.get(key),now=Date.now();

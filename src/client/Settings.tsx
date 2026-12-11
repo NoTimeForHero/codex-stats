@@ -28,7 +28,10 @@ const issueLabels: Record<string, string> = {
   cross_source_overlap_unverified: 'Неподтверждённое пересечение старых счётчиков; оставлена частичная оценка',
 };
 const rate = (value: number) => new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 6 }).format(value);
-export function Settings({ config, status, onSaved, onSync }: { config: Config; status: Status | null; onSaved: (settings: UserSettings) => Promise<void>; onSync: () => Promise<void> }) {
+export function Settings({ config, status, onSaved, onSync, onRefreshPrices }: {
+  config: Config; status: Status | null; onSaved: (settings: UserSettings) => Promise<void>;
+  onSync: () => Promise<void>; onRefreshPrices: () => Promise<boolean>;
+}) {
   const [tab, setTab] = useState<'general' | 'prices' | 'diagnostics'>('general');
   const [sourcePath, setSourcePath] = useState(config.settings.sourcePath), [timezone, setTimezone] = useState(config.settings.timezone);
   const [aliases, setAliases] = useState(Object.entries(config.settings.aliases).map(([from, to]) => ({ from, to })));
@@ -39,6 +42,8 @@ export function Settings({ config, status, onSaved, onSync }: { config: Config; 
   const [distros, setDistros] = useState<WslDiscovery['distros'] | null>(null);
   const [discovering, setDiscovering] = useState(false), [wslError, setWslError] = useState('');
   const [saving, setSaving] = useState(false), [error, setError] = useState(''), [saved, setSaved] = useState('');
+  const [refreshingPrices, setRefreshingPrices] = useState(false);
+  const [priceRefresh, setPriceRefresh] = useState<{ message: string; error?: boolean } | null>(null);
   const [rebuilding, setRebuilding] = useState(false);
   const [confirmRebuild, setConfirmRebuild] = useState(false);
   const report = status?.report;
@@ -77,6 +82,18 @@ export function Settings({ config, status, onSaved, onSync }: { config: Config; 
     try { const result = await api<{ started: boolean }>('rebuild', {}); setSaved(result.started ? 'Повторный импорт запущен. Прогресс виден в верхней панели.' : 'Импорт уже выполняется.'); await onSync(); }
     catch (e) { setError((e as Error).message); } finally { setRebuilding(false); }
   }
+  async function refreshPrices() {
+    setRefreshingPrices(true);
+    setPriceRefresh(null);
+    try {
+      const changed = await onRefreshPrices();
+      setPriceRefresh({ message: changed ? 'Новые тарифы добавлены. Оценки стоимости пересчитаны.' : 'Каталог LiteLLM проверен. Новых тарифов нет.' });
+    } catch (e) {
+      setPriceRefresh({ message: (e as Error).message, error: true });
+    } finally {
+      setRefreshingPrices(false);
+    }
+  }
   return <div className="view-content">
     <section className="history-intro"><div><h1>Настройки и данные</h1><p>Источники Windows и WSL, прозрачные тарифы и качество импорта.</p></div></section>
     <div className="segmented settings-tabs">{([['general', 'Основное'], ['prices', 'Тарифы API'], ['diagnostics', 'Диагностика']] as const).map(([key, label]) => <button key={key} className={tab === key ? 'selected' : ''} onClick={() => setTab(key)} aria-pressed={tab === key}>{label}{key === 'diagnostics' && report && (report.issues.length > 0 || report.missing > 0) && <span className="warning-dot" />}</button>)}</div>
@@ -107,7 +124,14 @@ export function Settings({ config, status, onSaved, onSync }: { config: Config; 
       <div className="save-settings"><span className="fine-print">Настройки хранятся на этом компьютере.</span><button className="button primary" type="submit" disabled={saving}>{saving ? 'Сохраняем…' : 'Сохранить настройки'}</button></div>
     </form>}
     {tab === 'prices' && <>
-      <Panel title="Снимок тарифов API" subtitle={`${config.prices.scenario} · ${config.prices.currency} за 1 млн токенов`} actions={<a className="button small" href={config.prices.source} target="_blank" rel="noreferrer">Прайс OpenAI ↗</a>}>
+      <Panel title="Снимок тарифов API" subtitle={`${config.prices.scenario} · ${config.prices.currency} за 1 млн токенов`} actions={<div className="price-actions">
+        <button className="button small" type="button" onClick={() => void refreshPrices()} disabled={refreshingPrices}>
+          {refreshingPrices ? <><span className="spinner" aria-hidden="true" />Проверяем LiteLLM…</> : <><Icon name="refresh" size={15} />Обновить тарифы</>}
+        </button>
+        <a className="button small" href={config.prices.source} target="_blank" rel="noreferrer">Прайс OpenAI ↗</a>
+      </div>}>
+        {priceRefresh && (priceRefresh.error ? <ErrorBox message={priceRefresh.message} /> :
+          <div className="notice success" role="status"><Icon name="check" /><span>{priceRefresh.message}</span></div>)}
         <div className="notice"><span>Вся выбранная история пересчитывается по одному снимку цен. Это оценка API-эквивалента, а не исторический счёт и не стоимость вашей подписки ChatGPT.</span></div>
         <div className="table-scroll"><table><thead><tr><th>Точная модель</th><th>Режим</th><th>Вход</th><th>Чтение кэша</th><th>Запись 30 мин</th><th>Запись 12 ч</th><th>Выход</th><th>Порог контекста</th></tr></thead>
           <tbody>{config.prices.models.flatMap(model => (['standard', 'fast', 'ultrafast'] as const).map(mode => {

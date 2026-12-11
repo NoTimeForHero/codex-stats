@@ -78,3 +78,10 @@ select option{color:#d0cfdf;background:#181922}
 .model-speed-badge.fast { color: #91ead8; background: #153832; border-color: #32665b; }
 .model-speed-badge.ultrafast { color: #dbc5ff; background: #302244; border-color: #634984; }
 .model-with-mode-help { text-decoration: underline dotted; text-underline-offset: 3px; }
+
+.price-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}

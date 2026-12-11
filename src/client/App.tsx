@@ -53,6 +53,11 @@ export function App() {
     setConfig(c => c ? { ...c, settings } : c);
     await poll();
   }
+  async function refreshPrices() {
+    const { changed } = await api<{ changed: boolean }>('prices/refresh', {});
+    await poll();
+    return changed;
+  }
   const hasWarnings = !!status?.lastError || !!status?.report?.missing || !!status?.report?.issues.length || !!status?.report?.sources?.some(source => !source.available);
   const wslEnabled = config?.settings.wsl?.enabled !== false;
   const sourceLabel = wslEnabled ? 'Windows + WSL' : 'Windows';
@@ -80,7 +85,7 @@ export function App() {
         {!config ? !error && <Loading label="Подключаем локальную статистику…" /> : <>
           {view === 'overview' && <Overview config={config} filters={filters} setFilters={setFilters} revision={`${status?.dataVersion || ''}:${status?.report?.completedAt || 0}`} onDay={day => { setActivityDay(day); setView('history'); }} />}
           {view === 'history' && <History config={config} filters={filters} setFilters={setFilters} revision={status?.dataVersion || ''} activityDay={activityDay} clearDay={() => setActivityDay('')} />}
-          {view === 'settings' && <Settings config={config} status={status} onSaved={saved} onSync={sync} />}
+          {view === 'settings' && <Settings config={config} status={status} onSaved={saved} onSync={sync} onRefreshPrices={refreshPrices} />}
         </>}
       </main>
       <footer className="app-footer"><div className="footer-status"><span><span className="footer-dot" />Данные остаются на этом компьютере</span><span>{hasWarnings ? <button className="text-button amber" onClick={() => setView('settings')}>Покрытие с предупреждениями</button> : 'Всё время = доступная локальная история'}<span className="dot-separator">·</span>Версия пакета {__PACKAGE_VERSION__}</span></div><a className="icon-attribution" href="https://icons8.ru/" target="_blank" rel="noreferrer">Иконка приложения — Icons8</a></footer>

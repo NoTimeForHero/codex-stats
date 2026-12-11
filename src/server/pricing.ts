@@ -142,7 +142,7 @@ function importPrices(catalog: unknown, existing: Price[], cache: PriceCache): P
 }
 
 async function fetchCatalog(signal: AbortSignal): Promise<unknown> {
-  const response = await fetch(catalogUrl, { signal, redirect: 'error' });
+  const response = await fetch(catalogUrl, { signal, redirect: 'error', cache: 'no-store' });
   if (!response.ok || !response.body) throw new Error('LiteLLM unavailable');
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -167,6 +167,7 @@ export class PriceCatalog {
   private readonly stop = new AbortController();
   private cache: PriceCache;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private pending: Promise<boolean> | undefined;
 
   constructor(directory: string) {
     this.file = path.join(directory, 'prices-cache.json');
@@ -190,44 +191,58 @@ export class PriceCatalog {
 
   start(publish: (snapshot: PriceSnapshot) => void) {
     if (this.timer || this.stop.signal.aborted) return;
-    const schedule = () => {
-      if (this.stop.signal.aborted) return;
-      const now = Date.now();
-      const checkedAt = this.cache.checkedAt;
-      const delay = checkedAt && checkedAt <= now ? Math.max(0, checkedAt + refreshInterval - now) : 0;
-      this.timer = setTimeout(() => {
-        void this.refresh(publish).catch(() => {
-          console.warn('Не удалось применить сохранённые тарифы LiteLLM.');
-        }).finally(schedule);
-      }, delay);
-      this.timer.unref();
-    };
-    schedule();
+    this.schedule(publish);
   }
 
-  private async refresh(publish: (snapshot: PriceSnapshot) => void) {
+  private schedule(publish: (snapshot: PriceSnapshot) => void) {
+    if (this.stop.signal.aborted) return;
+    clearTimeout(this.timer);
+    const now = Date.now();
+    const checkedAt = this.cache.checkedAt;
+    const delay = checkedAt && checkedAt <= now ? Math.max(0, checkedAt + refreshInterval - now) : 0;
+    this.timer = setTimeout(() => {
+      void this.refresh(publish).catch(() => {
+        if (!this.stop.signal.aborted) console.warn('Не удалось обновить тарифы из LiteLLM.');
+      });
+    }, delay);
+    this.timer.unref();
+  }
+
+  refresh(publish: (snapshot: PriceSnapshot) => void): Promise<boolean> {
+    this.pending ??= this.check(publish).finally(() => {
+      this.pending = undefined;
+      if (this.timer) this.schedule(publish);
+    });
+    return this.pending;
+  }
+
+  private async check(publish: (snapshot: PriceSnapshot) => void) {
+    this.stop.signal.throwIfAborted();
     const checkedAt = Date.now();
     const signal = AbortSignal.any([this.stop.signal, AbortSignal.timeout(10_000)]);
-    let additions: Partial<PriceCache> = {};
+    let additions: Partial<PriceCache> | undefined;
     try {
       additions = importPrices(await fetchCatalog(signal), this.snapshot.models, this.cache);
     } catch {
       // Keep the last usable prices and record the attempt for the daily schedule.
     }
-    if (this.stop.signal.aborted) return;
-    const changed = additions.models !== undefined;
-    const next: PriceCache = { ...this.cache, ...additions, checkedAt, updatedAt: changed ? checkedAt : this.cache.updatedAt };
+    this.stop.signal.throwIfAborted();
+    const changed = additions?.models !== undefined;
+    const updatedAt = changed ? Math.max(Date.now(), this.cache.updatedAt + 1) : this.cache.updatedAt;
+    const next: PriceCache = { ...this.cache, ...additions, checkedAt, updatedAt };
     const temp = this.file + '.tmp';
     try {
       fs.writeFileSync(temp, JSON.stringify(next), { mode: 0o600 });
       fs.renameSync(temp, this.file);
-    } catch {
+    } catch (error) {
       try { fs.rmSync(temp, { force: true }); } catch {}
       this.cache = { ...this.cache, checkedAt };
-      return;
+      throw error;
     }
     this.cache = next;
+    if (!additions) throw new Error('Unable to load the LiteLLM catalog');
     if (changed) publish(this.snapshot);
+    return changed;
   }
 
   close() {
