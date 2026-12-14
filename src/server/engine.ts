@@ -55,7 +55,9 @@ export class Engine {
   private readState(settings:Settings){
       const snapshot=readSources(this.directory,settings);
       const weeklyResetAt=snapshot.weeklyLimit?.resetsAt??null;
-      const version=hash({threads:snapshot.threads,events:snapshot.events,turns:snapshot.turns,settings,weeklyResetAt});
+      // Keep the overview display preference out of the index revision.
+      const {showDiscountsOnOverview,...analyticsSettings}=settings;
+      const version=hash({threads:snapshot.threads,events:snapshot.events,turns:snapshot.turns,settings:analyticsSettings,weeklyResetAt});
       return {version,analytics:version===this.indexVersion?this.analytics:new Analytics(snapshot.threads,snapshot.events,snapshot.turns,settings,this.analytics.prices,weeklyResetAt),
         report:snapshot.report};
   }
@@ -103,7 +105,15 @@ export class Engine {
     return true;
   }
   updateSettings(settings:Settings){
-    const discountsOnly=isDeepStrictEqual({...this.settings,discounts:settings.discounts},settings);
+    const showDiscountsOnOverview=settings.showDiscountsOnOverview??this.settings.showDiscountsOnOverview??false;
+    settings={...settings,showDiscountsOnOverview};
+    const current={...this.settings,showDiscountsOnOverview};
+    if(isDeepStrictEqual(current,settings)){
+      saveSettings(settings,this.directory);
+      this.settings=settings;
+      return;
+    }
+    const discountsOnly=isDeepStrictEqual({...current,discounts:settings.discounts},settings);
     if(this.worker&&!discountsOnly)throw new HttpError(409,'Дождитесь завершения импорта перед изменением настроек.');
     // Prepare the complete new snapshot before saving/publishing its label.
     // A damaged destination index must never relabel old data as another source.
@@ -120,10 +130,10 @@ export class Engine {
     try{return {changed:await this.priceCatalog.refresh(this.applyPrices)};}
     catch{throw new HttpError(503,'Не удалось обновить тарифы из LiteLLM. Повторите попытку.');}
   }
-  overview(period:Period,filter:Filters){
-    const key=hash({period,filter}),old=this.overviewCache.get(key),now=Date.now();
+  overview(period:Period,filter:Filters,discounts=false){
+    const key=hash({period,filter,discounts}),old=this.overviewCache.get(key),now=Date.now();
     if(old&&now-old.at<10000&&(!old.value.weeklyResetAt||now<old.value.weeklyResetAt))return old.value;
-    const value=this.analytics.overview(period,filter,now);
+    const value=this.analytics.overview(period,filter,now,discounts);
     if(this.overviewCache.size>64)this.overviewCache.clear();
     this.overviewCache.set(key,{at:now,value});return value;
   }

@@ -84,7 +84,7 @@ export function turnDuration(turns:Turn[],now=Date.now()) {
 }
 
 export interface Filters { project?:string; model?:string; scope?:'user'|'service'|'all'; archived?:'all'|'yes'|'no'; search?:string; from?:number; to?:number; activityDay?:string }
-interface PreparedEvent { totals:Totals; low:Decimal; high:Decimal; root:string }
+interface PreparedEvent { totals:Totals; low:Decimal; high:Decimal; root:string; divisor?:number }
 class Aggregate {
   private totals=emptyTotals();private low=new Money(0);private high=new Money(0);
   private models=new Set<string>();private chats=new Set<string>();
@@ -99,12 +99,15 @@ class Aggregate {
   }
   finish():Totals{return {...this.totals,cost:{...this.totals.cost,low:this.low.toString(),high:this.high.toString()},models:[...this.models],chats:this.chats.size};}
 }
-class HistoryAggregate extends Aggregate {
+class DiscountAggregate extends Aggregate {
+  constructor(private readonly mode: 'both' | 'discounted') { super(); }
+
   // Pool requests with the same divisor before dividing to avoid summing rounded thirds.
   private eligible?: Map<number, { low: Decimal; high: Decimal }>;
 
-  add(event: PreparedEvent, divisor?: number) {
+  add(event: PreparedEvent) {
     super.add(event);
+    const { divisor } = event;
     if (!divisor || event.high.isZero()) return;
     this.eligible ??= new Map();
     const previous = this.eligible.get(divisor);
@@ -122,7 +125,9 @@ class HistoryAggregate extends Aggregate {
       low = low.minus(amount.low).plus(amount.low.div(divisor));
       high = high.minus(amount.high).plus(amount.high.div(divisor));
     }
-    totals.discountedCost = { ...totals.cost, low: low.toString(), high: high.toString() };
+    const discounted = { ...totals.cost, low: low.toString(), high: high.toString() };
+    if (this.mode === 'both') totals.discountedCost = discounted;
+    else totals.cost = discounted;
     return totals;
   }
 }
@@ -193,18 +198,16 @@ export class Analytics {
     if(sourceIncomplete)cost.unpricedCalls=Math.max(1,cost.unpricedCalls);
     const uncached=e.input===null||e.cached===null||e.write===null||e.cached+e.write>e.input?null:e.input-e.cached-e.write;
     const totals:Totals={...e,cost,calls:1,chats:0,incomplete:sourceIncomplete||tokenFields.some(k=>e[k]===null)||uncached===null?1:0,uncached,models:[modelName(e)]};
-    const prepared={totals,low:new Money(cost.low),high:new Money(cost.high),root:this.root(e.threadId)};
+    const divisor=e.model ? this.discounts.get(e.model) : undefined;
+    const prepared={totals,low:new Money(cost.low),high:new Money(cost.high),root:this.root(e.threadId),divisor};
     this.prepared.set(e,prepared);return prepared;
   }
-  private addHistory(total:HistoryAggregate,e:UsageEvent) {
-    total.add(this.prepare(e),e.model ? this.discounts.get(e.model) : undefined);
-  }
   summarize(events:UsageEvent[]):Totals {
-    const total=new HistoryAggregate();for(const e of events)this.addHistory(total,e);return total.finish();
+    const total=new DiscountAggregate('both');for(const e of events)total.add(this.prepare(e));return total.finish();
   }
   grouped(events:UsageEvent[],group:(e:UsageEvent)=>[string,string]):Breakdown[] {
-    const map=new Map<string,{name:string;total:HistoryAggregate}>();
-    for(const e of events){const[id,name]=group(e);const entry=map.get(id)||{name,total:new HistoryAggregate()};this.addHistory(entry.total,e);map.set(id,entry);}
+    const map=new Map<string,{name:string;total:DiscountAggregate}>();
+    for(const e of events){const[id,name]=group(e);const entry=map.get(id)||{name,total:new DiscountAggregate('both')};entry.total.add(this.prepare(e));map.set(id,entry);}
     return [...map].map(([id,v])=>({id,name:v.name,totals:v.total.finish()})).sort((a,b)=>new Decimal(b.totals.cost.low).cmp(a.totals.cost.low)||(b.totals.total??0)-(a.totals.total??0));
   }
   private matchEvent(e:UsageEvent,f:Filters) {
@@ -212,7 +215,8 @@ export class Analytics {
     return this.allowed(e.threadId,f.scope)&&(!f.model||e.model===f.model)&&(!f.project||root?.projectId===f.project)&&
       (f.archived!=='yes'||!!root?.archived)&&(f.archived!=='no'||!root?.archived);
   }
-  overview(period:Period,f:Filters={},now=Date.now()):Overview {
+  overview(period:Period,f:Filters={},now=Date.now(),discounts=false):Overview {
+    const newTotal = () => discounts && this.discounts.size ? new DiscountAggregate('discounted') : new Aggregate();
     const resetsAt=this.weeklyResetAt;
     const weeklyStart=resetsAt===null?now:resetsAt-WEEKLY_LIMIT_MINUTES*60_000;
     const weeklyResetAt=resetsAt!==null&&weeklyStart<=now&&now<resetsAt?resetsAt:null;
@@ -231,17 +235,17 @@ export class Analytics {
         buckets.push({start:d.toMillis(),next:d.plus({[unit]:1}).toMillis(),key:d.toISO()!,label:d.toFormat(bucket==='hour'?'HH:mm':bucket==='month'?'LLL yyyy':'dd LLL',{locale:'ru'}),models:new Map()});
       }
     }
-    const total=new Aggregate(),models=new Map<string,Aggregate>(),projects=new Map<string,{name:string;total:Aggregate}>(),days=new Map<string,Aggregate>();
+    const total=newTotal(),models=new Map<string,Aggregate>(),projects=new Map<string,{name:string;total:Aggregate}>(),days=new Map<string,Aggregate>();
     let bucketIndex=0,dayEnd=-Infinity,dayKey='';
     for(const e of events){
       const prepared=this.prepare(e),model=modelName(e),root=this.threads.get(prepared.root)!;
       total.add(prepared);
-      const modelTotal=models.get(model)||new Aggregate();modelTotal.add(prepared);models.set(model,modelTotal);
-      const project=projects.get(root.projectId)||{name:root.project,total:new Aggregate()};project.total.add(prepared);projects.set(root.projectId,project);
+      const modelTotal=models.get(model)||newTotal();modelTotal.add(prepared);models.set(model,modelTotal);
+      const project=projects.get(root.projectId)||{name:root.project,total:newTotal()};project.total.add(prepared);projects.set(root.projectId,project);
       while(bucketIndex<buckets.length-1&&e.at>=buckets[bucketIndex].next)bucketIndex++;
-      const point=buckets[bucketIndex],pointTotal=point.models.get(model)||new Aggregate();pointTotal.add(prepared);point.models.set(model,pointTotal);
+      const point=buckets[bucketIndex],pointTotal=point.models.get(model)||newTotal();pointTotal.add(prepared);point.models.set(model,pointTotal);
       if(e.at>=dayEnd){const day=date(e.at).startOf('day');dayEnd=day.plus({days:1}).toMillis();dayKey=day.toISODate()!;}
-      const dayTotal=days.get(dayKey)||new Aggregate();dayTotal.add(prepared);days.set(dayKey,dayTotal);
+      const dayTotal=days.get(dayKey)||newTotal();dayTotal.add(prepared);days.set(dayKey,dayTotal);
     }
     const ranked=(rows:Breakdown[])=>rows.sort((a,b)=>new Decimal(b.totals.cost.low).cmp(a.totals.cost.low)||(b.totals.total??0)-(a.totals.total??0));
     const byModel=ranked([...models].map(([id,total])=>({id,name:id,totals:total.finish()})));

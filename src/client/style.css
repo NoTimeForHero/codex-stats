@@ -79,6 +79,16 @@ select option{color:#d0cfdf;background:#181922}
 .model-speed-badge.ultrafast { color: #dbc5ff; background: #302244; border-color: #634984; }
 .model-with-mode-help { text-decoration: underline dotted; text-underline-offset: 3px; }
 
+:root { --discount-blue: #409cff; }
+.overview-discounts.checkbox-field {
+  width: fit-content;
+  margin-block: -6px -4px;
+  font-size: 12px;
+}
+.overview-discounts:hover { color: #ecebf4; }
+.overview-discounts input { cursor: pointer; }
+.featured.with-discounts .cost-large { color: var(--discount-blue); }
+
 .discount-settings {
   display: flex;
   flex-wrap: wrap;
@@ -102,7 +112,7 @@ select option{color:#d0cfdf;background:#181922}
 }
 .history-cost, .detail-summary > div { min-width: 0; }
 .history-cost .cost-pair { justify-content: flex-end; font-size: 13px; }
-.history-cost .cost-pair .money { font-size: calc(1em + 2px); color: #409cff; white-space: normal; }
+.history-cost .cost-pair .money { font-size: calc(1em + 2px); color: var(--discount-blue); white-space: normal; }
 .history-cost .cost-pair s { font-size: calc(1em - 1px); font-weight: 600; color: #c7bee9; }
 .detail-summary .cost-pair s { color: #9292ac; font-size: 14px; }
 .original-cost { color: #9696af; }

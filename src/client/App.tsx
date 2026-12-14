@@ -53,6 +53,11 @@ export function App() {
     setConfig(c => c ? { ...c, settings } : c);
     await poll();
   }
+  function overviewDiscountsSaved(showDiscountsOnOverview: boolean) {
+    setConfig(current => current && {
+      ...current, settings: { ...current.settings, showDiscountsOnOverview },
+    });
+  }
   async function refreshPrices() {
     const { changed } = await api<{ changed: boolean }>('prices/refresh', {});
     await poll();
@@ -84,7 +89,7 @@ export function App() {
         {pollError && <ErrorBox message={`Данные не обновлены: ${pollError}`} retry={() => void sync()} />}
         {status?.lastError && !pollError && <ErrorBox message={`Последний импорт не завершён: ${status.lastError}`} retry={() => void sync()} />}
         {!config ? !error && <Loading label="Подключаем локальную статистику…" /> : <>
-          {view === 'overview' && <Overview config={config} filters={filters} setFilters={setFilters} revision={`${status?.dataVersion || ''}:${status?.report?.completedAt || 0}`} onDay={day => { setActivityDay(day); setView('history'); }} />}
+          {view === 'overview' && <Overview config={config} filters={filters} setFilters={setFilters} revision={`${status?.dataVersion || ''}:${status?.report?.completedAt || 0}`} onDiscountsSaved={overviewDiscountsSaved} onDay={day => { setActivityDay(day); setView('history'); }} />}
           {view === 'history' && <History config={config} filters={filters} setFilters={setFilters} revision={status?.dataVersion || ''} activityDay={activityDay} clearDay={() => setActivityDay('')} />}
           {view === 'settings' && <Settings config={config} status={status} onSaved={saved} onSync={sync} onRefreshPrices={refreshPrices} updates={updates} appVersion={__APP_VERSION__} packageVersion={__PACKAGE_VERSION__} />}
         </>}

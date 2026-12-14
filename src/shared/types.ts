@@ -51,6 +51,7 @@ export interface WslSource { distro: string; path: string }
 export interface Settings {
   sourcePath: string; timezone: string; aliases: Record<string, string>;
   discounts?: DiscountOverrides;
+  showDiscountsOnOverview?: boolean;
   includeCli?: boolean;
   wsl?: { enabled: boolean; sources: WslSource[] };
 }

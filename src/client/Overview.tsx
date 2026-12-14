@@ -24,29 +24,53 @@ function BreakdownPanel({ title, rows, metric, onFilter }: { title: string; rows
     {!rows.length ? <p className="muted compact-empty">Нет данных за этот период</p> : <div className="breakdown-list">{rows.slice(0, 8).map((row, index) => <button key={row.id} className="breakdown-item" onClick={() => onFilter(row.id)} title={`Показать ${row.name}`}><div className="breakdown-top"><span className="breakdown-name"><i style={{ backgroundColor: palette[index % palette.length] }} />{row.name}</span><span>{metric === 'cost' ? costValue(row.totals.cost, row.totals.calls) : compact(row.totals[metric])}</span></div><span className="bar-track"><span style={{ width: `${Math.max(1, value(row.totals) / max * 100)}%`, backgroundColor: palette[index % palette.length] }} /></span>{row.totals.cost.unpriced > 0 && metric === 'cost' && <small className="amber">{costNote(row.totals)}</small>}</button>)}</div>}
   </Panel>;
 }
-export function Overview({ config, filters, setFilters, revision, onDay }: { config: Config; filters: Filters; setFilters: (f: Filters) => void; revision: string; onDay: (day: string) => void }) {
+export function Overview({ config, filters, setFilters, revision, onDay, onDiscountsSaved }: {
+  config: Config; filters: Filters; setFilters: (f: Filters) => void; revision: string;
+  onDay: (day: string) => void; onDiscountsSaved: (enabled: boolean) => void;
+}) {
   const [period, setPeriod] = useState<Period>('7');
   const [metric, setMetric] = useState<Metric>('cost');
   const [table, setTable] = useState(false);
-  const [result, setResult] = useState<{ period: Period; data: OverviewData } | null>(null);
+  const [pendingDiscounts, setPendingDiscounts] = useState<boolean | null>(null);
+  const [saveError, setSaveError] = useState('');
+  const discounts = pendingDiscounts ?? config.settings.showDiscountsOnOverview ?? false;
+  const [result, setResult] = useState<{ period: Period; discounts: boolean; data: OverviewData } | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   const [retry, setRetry] = useState(0);
+  async function changeDiscounts(enabled: boolean) {
+    setSaveError('');
+    setPendingDiscounts(enabled);
+    try {
+      await api('settings/overview', { showDiscountsOnOverview: enabled });
+      onDiscountsSaved(enabled);
+    } catch {
+      setSaveError('Не удалось сохранить режим скидок. Восстановлен предыдущий выбор.');
+    } finally {
+      setPendingDiscounts(null);
+    }
+  }
   useEffect(() => {
     const controller = new AbortController(); setLoading(true); setError('');
-    api<OverviewData>(`overview?${query({ period, ...filters })}`, undefined, controller.signal)
-      .then(data => { if (!controller.signal.aborted) setResult({ period, data }); })
+    api<OverviewData>(`overview?${query({ period, ...filters, discounts: String(discounts) })}`, undefined, controller.signal)
+      .then(data => { if (!controller.signal.aborted) setResult({ period, discounts, data }); })
       .catch(e => { if (!controller.signal.aborted) setError(e.message); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [period, filters.project, filters.model, filters.scope, revision, retry]);
-  const data = result?.period === period ? result.data : null;
+  }, [period, filters.project, filters.model, filters.scope, revision, retry, discounts]);
+  const data = result?.period === period && result.discounts === discounts ? result.data : null;
   const timezone = config.settings.timezone;
   const weeklyDescription = 'Статистика с начала текущего недельного окна лимита Codex';
   const values = (key: keyof Totals | 'cost') => data?.series.map(point => Object.values(point.models).reduce((n, t) => n + (key === 'cost' ? Number(t.cost.low) : typeof t[key] === 'number' ? t[key] as number : 0), 0)) || [];
   const totals = data?.totals;
   const bucketNames = { hour: 'По часам', day: 'По дням', week: 'По неделям', month: 'По месяцам' };
   return <div className="view-content">
+    <label className="checkbox-field overview-discounts">
+      <input type="checkbox" checked={discounts} disabled={pendingDiscounts !== null}
+        onChange={event => void changeDiscounts(event.target.checked)} />
+      <span>Выводить с учётом скидок</span>
+    </label>
+    {saveError && <ErrorBox message={saveError} />}
     <section className="filter-panel"><div className="segmented periods" aria-label="Период">{periods.map(id => <button key={id} className={period === id ? 'selected' : ''} aria-pressed={period === id} onClick={() => setPeriod(id)}>{periodLabels[id]}</button>)}</div><FilterSelects value={filters} change={setFilters} config={config} /></section>
     {error && <ErrorBox message={error} retry={() => setRetry(n => n + 1)} />}
     {!data ? !error && <Loading /> : <div className={loading ? 'data-content updating' : 'data-content'} aria-busy={loading}>
@@ -57,7 +81,19 @@ export function Overview({ config, filters, setFilters, revision, onDay }: { con
         <Empty title="Граница текущего окна пока неизвестна">Статистика появится, когда в журналах Codex будет время следующего недельного сброса.</Empty>
       </section> : <>
       <div className="stats-grid">
-        <section className="stat-card featured"><div className="stat-label"><span>Оценка по тарифам API</span><span className="pill">USD · по режимам</span></div><CostDisplay totals={totals!} large /><p className="subscription-note">Эквивалент API, а не списание по подписке</p><div className="cost-secondary"><div><span>В среднем за день</span><strong>{totals!.cost.priced ? usd(Number(totals!.cost.low) / data.days) : '—'}</strong></div><div><span>Самый дорогой день</span><strong>{data.bestDay && totals!.cost.priced ? usd(data.bestDay.cost) : '—'}{data.bestDay && <small>{data.bestDay.day.split('-').reverse().slice(0, 2).join('.')}</small>}</strong></div></div><Sparkline values={values('cost')} /></section>
+        <section className={discounts ? 'stat-card featured with-discounts' : 'stat-card featured'}>
+          <div className="stat-label">
+            <span>{discounts ? 'Оценка API с учётом скидок' : 'Оценка по тарифам API'}</span>
+            <span className="pill">USD · по режимам</span>
+          </div>
+          <CostDisplay totals={totals!} large />
+          <p className="subscription-note">Эквивалент API, а не списание по подписке</p>
+          <div className="cost-secondary">
+            <div><span>В среднем за день</span><strong>{totals!.cost.priced ? usd(Number(totals!.cost.low) / data.days) : '—'}</strong></div>
+            <div><span>Самый дорогой день</span><strong>{data.bestDay && totals!.cost.priced ? usd(data.bestDay.cost) : '—'}{data.bestDay && <small>{data.bestDay.day.split('-').reverse().slice(0, 2).join('.')}</small>}</strong></div>
+          </div>
+          <Sparkline values={values('cost')} />
+        </section>
         {([
           ['Всего токенов', totals!.total, 'total', '#a79bff', 'Вход + выход'],
           ['Выход', totals!.output, 'output', '#47cbb0', 'Включая reasoning'],

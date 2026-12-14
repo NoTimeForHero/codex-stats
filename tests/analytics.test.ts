@@ -106,7 +106,7 @@ describe('API estimates',()=>{
     expect(b.summarize([short]).cost.low).toBe('0.0008');
   });
 });
-describe('subscription discounts in history', () => {
+describe('subscription discounts', () => {
   const model = 'gpt-6.3-astra';
   const astra = event({ model, input: 0, cached: 0, output: 225000, total: 225000, reasoning: 0 });
   const sol = event({ id: 's', input: 0, cached: 0, output: 200000, total: 200000, reasoning: 0 });
@@ -130,6 +130,7 @@ describe('subscription discounts in history', () => {
     try {
       const a = new Analytics([thread('root')], [astra, sol], [turn], settings);
       expect(a.detail('root')!.turns[0].totals).toMatchObject({ cost: { low: '11' }, discountedCost: { low: '4' } });
+      expect(a.overview('all', {}, astra.at, true).totals.cost.low).toBe('4');
     } finally { rules.mockRestore(); }
   });
 
@@ -162,6 +163,36 @@ describe('subscription discounts in history', () => {
     expect(overview.totals.cost.low).toBe('29');
     expect(overview).toEqual(disabled.overview('all', {}, now));
     expect(JSON.stringify(overview)).not.toContain('discountedCost');
+    const discounted = enabled.overview('all', {}, now, true);
+    expect(discounted.totals.cost).toEqual(detail.row.totals.discountedCost);
+    expect(discounted.byProject[0].totals.cost.low).toBe('11');
+    expect(disabled.overview('all', {}, now, true)).toEqual(overview);
+    expect(enabled.detail('root')).toEqual(detail);
+  });
+
+  it('switches the peak day, model and project rankings and series together without changing usage', () => {
+    const threads = [
+      { ...thread('root'), projectId: 'first', project: 'First' },
+      { ...thread('other'), projectId: 'second', project: 'Second' },
+    ];
+    const other = { ...sol, threadId: 'other', at: astra.at + 86_400_000, output: 500000, total: 500000 };
+    const a = new Analytics(threads, [astra, other], [], settings);
+    const full = a.overview('all', {}, other.at);
+    const reduced = a.overview('all', {}, other.at, true);
+    expect(full.totals.cost.low).toBe('14');
+    expect(full.bestDay).toEqual({ day: '2026-10-22', cost: '9' });
+    expect(full.byModel[0].id).toBe(model);
+    expect(full.byProject[0].id).toBe('first');
+    expect(reduced.totals).toEqual({ ...full.totals, cost: { ...full.totals.cost, low: '8', high: '8' } });
+    expect(reduced.bestDay).toEqual({ day: '2026-10-23', cost: '5' });
+    expect(reduced.byModel.map(row => [row.id, row.totals.cost.low])).toEqual([[sol.model, '5'], [model, '3']]);
+    expect(reduced.byProject.map(row => [row.id, row.totals.cost.low])).toEqual([['second', '5'], ['first', '3']]);
+    expect(reduced.series[0].models[model].cost.low).toBe('3');
+    expect(reduced.series[1].models[sol.model!].cost.low).toBe('5');
+    expect(JSON.stringify(reduced)).not.toContain('discountedCost');
+    expect(a.overview('all', { model }, other.at, true).totals.cost.low).toBe('3');
+    expect(a.overview('today', {}, other.at, true).totals.cost.low).toBe('5');
+    expect(a.overview('all', {}, other.at)).toEqual(full);
   });
 
   it('matches only the exact logged model, independent of price aliases and similar model names', () => {
@@ -188,6 +219,10 @@ describe('subscription discounts in history', () => {
     expect(totals.cost).toMatchObject({ low: '5', high: '8', ranged: 300000, unpriced: 42, unpricedCalls: 1 });
     expect(totals.discountedCost).toEqual({ ...totals.cost, low: '3', high: '4' });
     expect(a.detail('root')!.agents[0].totals.discountedCost).toBeUndefined();
+    const overview = a.overview('all', {}, write.at, true);
+    expect(overview.totals.cost).toMatchObject({ low: '3', high: '4', ranged: 300000 });
+    expect(overview.series[0].models[model].cost).toMatchObject({ low: '1', high: '2' });
+    expect(overview.coverage).toMatchObject({ unmatchedTotals: 42, missingUsage: 1 });
   });
 });
 

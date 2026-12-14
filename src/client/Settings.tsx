@@ -136,7 +136,7 @@ export function Settings({ config, status, onSaved, onSync, onRefreshPrices, upd
       <div className="save-settings"><span className="fine-print">Настройки хранятся на этом компьютере.</span><button className="button primary" type="submit" disabled={saving}>{saving ? 'Сохраняем…' : 'Сохранить настройки'}</button></div>
     </form>}
     {tab === 'prices' && <>
-      <Panel title="Скидки подписки ChatGPT" subtitle="Скидки действуют на всю историю чатов. На странице «Обзор» всегда показана полная стоимость по тарифам API.">
+      <Panel title="Скидки подписки ChatGPT" subtitle="Скидки действуют на всю историю чатов. Чтобы применить их на странице «Обзор», включите «Выводить с учётом скидок».">
         <div className="discount-settings">
           <div className="discount-options">
             {discounts.map(rule => {

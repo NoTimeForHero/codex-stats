@@ -97,6 +97,41 @@ describe('local HTTP boundary',()=>{
       expect(engine.analytics.overview('week',{},restartedAt+7*day)).toMatchObject({weeklyResetAt:null,series:[],totals:{calls:0}});
     }finally{await app.close();}
   });
+  it('persists the overview checkbox independently of imports, source access and history snapshots', async () => {
+    const directory = temp(), sourcePath = path.join(directory, 'missing-source');
+    const settings = { sourcePath, timezone: 'Europe/Moscow', aliases: {}, wsl: { enabled: false, sources: [] } };
+    saveSettings(settings, directory);
+    const { app, engine } = await createApp({ directory, autoStart: false, serveClient: false });
+    const headers = { host: '127.0.0.1:3210' };
+    const save = (showDiscountsOnOverview: unknown) => app.inject({
+      method: 'POST', url: '/api/settings/overview', headers, payload: { showDiscountsOnOverview },
+    });
+    const config = async () => (await app.inject({ url: '/api/config', headers })).json().settings;
+    const original = engine.analytics, version = engine.status().dataVersion;
+    const clear = vi.spyOn(engine.pager, 'clear'), sync = vi.spyOn(engine, 'sync').mockReturnValue(false);
+    try {
+      expect((await config()).showDiscountsOnOverview).toBe(false);
+      for (const invalid of ['true', 1, null, undefined]) expect((await save(invalid)).statusCode).toBe(400);
+      expect((await save(true)).statusCode).toBe(200);
+      expect(await config()).toMatchObject({ ...settings, showDiscountsOnOverview: true });
+      engine.reload();
+      expect(engine.analytics).toBe(original);
+      expect(engine.status().dataVersion).toBe(version);
+      expect(clear).not.toHaveBeenCalled();
+      expect(sync).not.toHaveBeenCalled();
+      const restarted = new Engine(directory);
+      try { expect(restarted.settings.showDiscountsOnOverview).toBe(true); }
+      finally { await restarted.close(); }
+      const blocked = path.join(directory, 'settings.json.tmp');
+      fs.mkdirSync(blocked);
+      expect((await save(false)).statusCode).toBe(500);
+      expect((await config()).showDiscountsOnOverview).toBe(true);
+      fs.rmdirSync(blocked);
+      expect((await save(false)).statusCode).toBe(200);
+      expect((await config()).showDiscountsOnOverview).toBe(false);
+    } finally { await app.close(); }
+  });
+
   it('applies history discounts on save, keeps overrides after rebuilding and restores the default', async () => {
     const directory = temp(), sourcePath = temp();
     const settings = { sourcePath, timezone: 'Europe/Moscow', aliases: {}, wsl: { enabled: false, sources: [] } };
@@ -118,10 +153,21 @@ describe('local HTTP boundary',()=>{
     try {
       expect((await get('/api/config')).settings.discounts).toMatchObject({ 'astra-6.3': null });
       expect(await totals()).toMatchObject({ cost: { low: '9' }, discountedCost: { low: '3' } });
+      const overview = '/api/overview?period=all';
+      expect((await app.inject({ url: overview + '&discounts=1', headers })).statusCode).toBe(400);
+      expect((await get(overview)).totals.cost.low).toBe('9');
+      expect((await get(overview + '&discounts=true')).totals.cost.low).toBe('3');
+      expect((await get(overview + '&discounts=false')).totals.cost.low).toBe('9');
+      expect((await get(overview + '&discounts=true')).totals.cost.low).toBe('3');
+      expect((await app.inject({ url: '/api/settings/overview', method: 'POST', headers, payload: { showDiscountsOnOverview: true } })).statusCode).toBe(200);
+      expect((await get(overview)).totals.cost.low).toBe('9');
+      expect((await totals()).discountedCost.low).toBe('3');
       for (const invalid of [[], null, { 'astra-6.3': 'false' }, { unknown: true }]) {
         expect((await save(invalid)).statusCode).toBe(400);
       }
       expect((await save({ 'astra-6.3': false })).statusCode).toBe(200);
+      expect((await get('/api/config')).settings.showDiscountsOnOverview).toBe(true);
+      expect((await get(overview + '&discounts=true')).totals.cost.low).toBe('9');
       expect(sync).not.toHaveBeenCalled();
       expect((await totals()).discountedCost).toBeUndefined();
       expect((await get('/api/thread/task')).row.totals).toEqual(await totals());

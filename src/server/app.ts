@@ -53,7 +53,8 @@ export async function createApp(options:{directory?:string;port?:number;dev?:boo
   app.get('/api/overview',async request=>{
     const q=request.query as Record<string,unknown>,period=q.period||'today';
     if(typeof period!=='string'||!periods.includes(period as Period))throw new HttpError(400,'Неизвестный период');
-    return engine.overview(period as Period,parseFilters(q));
+    if(q.discounts!==undefined&&q.discounts!=='true'&&q.discounts!=='false')throw new HttpError(400,'Неверный режим скидок');
+    return engine.overview(period as Period,parseFilters(q),q.discounts==='true');
   });
   app.get('/api/history',async request=>{
     const q=request.query as Record<string,unknown>;
@@ -67,6 +68,12 @@ export async function createApp(options:{directory?:string;port?:number;dev?:boo
   app.post('/api/sync',async()=>({started:engine.sync()}));
   app.post('/api/prices/refresh',async()=>engine.refreshPrices());
   app.post('/api/rebuild',async()=>({started:engine.rebuild()}));
+  app.post('/api/settings/overview',async request=>{
+    const value=(request.body as {showDiscountsOnOverview?:unknown} | null)?.showDiscountsOnOverview;
+    if(typeof value!=='boolean')throw new HttpError(400,'Неверный режим скидок в обзоре');
+    engine.updateSettings({...engine.settings,showDiscountsOnOverview:value});
+    return {showDiscountsOnOverview:value};
+  });
   app.post('/api/settings',async request=>{
     let settings;
     try{settings=validateSettings(request.body);}catch{throw new HttpError(400,'Проверьте папку источника, настройки CLI и WSL, часовой пояс, скидки и таблицу алиасов.');}
