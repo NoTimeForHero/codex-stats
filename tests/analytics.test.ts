@@ -1,4 +1,5 @@
-import { describe,it,expect } from 'vitest';
+import { describe,it,expect,vi } from 'vitest';
+import * as discountRegistry from '../src/shared/discounts.js';
 import { Analytics,periodBounds,priceEvent,turnDuration } from '../src/server/analytics.js';
 import { blankThread } from '../src/server/source.js';
 import { bundledPrices } from '../src/server/pricing.js';
@@ -105,6 +106,91 @@ describe('API estimates',()=>{
     expect(b.summarize([short]).cost.low).toBe('0.0008');
   });
 });
+describe('subscription discounts in history', () => {
+  const model = 'gpt-6.3-astra';
+  const astra = event({ model, input: 0, cached: 0, output: 225000, total: 225000, reasoning: 0 });
+  const sol = event({ id: 's', input: 0, cached: 0, output: 200000, total: 200000, reasoning: 0 });
+  const turn: Turn = { id: 'turn', threadId: 'root', status: 'completed', start: 0, end: 100, duration: 100 };
+  const agent = { ...thread('agent'), kind: 'subagent' as const, parentId: 'root' };
+
+  it('keeps registry IDs and target models unique and uses valid divisors', () => {
+    const { discounts } = discountRegistry;
+    expect(new Set(discounts.map(rule => rule.id)).size).toBe(discounts.length);
+    expect(new Set(discounts.map(rule => rule.model)).size).toBe(discounts.length);
+    for (const rule of discounts) {
+      expect(Number.isFinite(rule.divisor) && rule.divisor > 1).toBe(true);
+      expect(discountRegistry.activeDiscounts({ [rule.id]: null }).has(rule.model)).toBe(rule.enabledByDefault);
+      expect(discountRegistry.activeDiscounts({ [rule.id]: true }).get(rule.model)).toBe(rule.divisor);
+      expect(discountRegistry.activeDiscounts({ [rule.id]: false }).has(rule.model)).toBe(false);
+    }
+  });
+
+  it('supports independent divisors for multiple models in one turn', () => {
+    const rules = vi.spyOn(discountRegistry, 'activeDiscounts').mockReturnValueOnce(new Map([[model, 3], [sol.model!, 2]]));
+    try {
+      const a = new Analytics([thread('root')], [astra, sol], [turn], settings);
+      expect(a.detail('root')!.turns[0].totals).toMatchObject({ cost: { low: '11' }, discountedCost: { low: '4' } });
+    } finally { rules.mockRestore(); }
+  });
+
+  it('uses the bundled Standard and Fast tiers at the exact request boundary', () => {
+    const short = event({ model, input: 272000, cached: 20000, write: 2000, output: 1000, total: 273000, reasoning: 0 });
+    const long = { ...short, input: 272001, total: 273001 };
+    expect(priceEvent(short)).toMatchObject({ low: '2.068', high: '2.088' });
+    expect(priceEvent(long)).toMatchObject({ low: '4.116016', high: '4.156016' });
+    expect(priceEvent({ ...short, speed: 'fast' })).toMatchObject({ low: '4.136', high: '4.176' });
+    expect(priceEvent({ ...long, speed: 'fast' })).toMatchObject({ low: '8.232032', high: '8.312032' });
+    expect(priceEvent({ ...short, speed: 'ultrafast' }).unpricedCalls).toBe(1);
+  });
+
+  it('discounts only the eligible requests across turns, models and agents, leaving every overview total intact', () => {
+    const events = [astra, sol, { ...astra, id: 'a', speed: 'fast' as const, threadId: 'agent' }];
+    const create = (override: boolean | null) => new Analytics([thread('root'), agent], events, [turn],
+      { ...settings, discounts: { 'astra-6.3': override } });
+    const enabled = create(null), disabled = create(false);
+    const detail = enabled.detail('root')!;
+    expect(enabled.history()[0].totals).toEqual(detail.row.totals);
+    expect(detail.row.totals).toMatchObject({ cost: { low: '29' }, discountedCost: { low: '11', high: '11' } });
+    expect(detail.turns[0].totals).toMatchObject({ cost: { low: '11' }, discountedCost: { low: '5' } });
+    expect(detail.byModel.find(row => row.id === model)?.totals).toMatchObject({ cost: { low: '27' }, discountedCost: { low: '9' } });
+    expect(detail.byModel.find(row => row.id === sol.model)?.totals.discountedCost).toBeUndefined();
+    expect(detail.agents[0].totals).toMatchObject({ cost: { low: '18' }, discountedCost: { low: '6' } });
+    expect(create(true).detail('root')).toEqual(detail);
+    expect(JSON.stringify(disabled.detail('root'))).not.toContain('discountedCost');
+    const now = astra.at + 1000;
+    const overview = enabled.overview('all', {}, now);
+    expect(overview.totals.cost.low).toBe('29');
+    expect(overview).toEqual(disabled.overview('all', {}, now));
+    expect(JSON.stringify(overview)).not.toContain('discountedCost');
+  });
+
+  it('matches only the exact logged model, independent of price aliases and similar model names', () => {
+    const aliases = { 'gpt-6.3-astra-preview': model, 'gpt-6.3-astra-healthcare': model };
+    const a = new Analytics([thread('root')], [astra], [], { ...settings, aliases });
+    expect(a.history()[0].totals.discountedCost?.low).toBe('3');
+    for (const id of ['gpt-6-astra', ...Object.keys(aliases)]) {
+      const totals = a.summarize([{ ...astra, model: id }]);
+      expect(totals.cost.priced).toBeGreaterThan(0);
+      expect(totals.discountedCost).toBeUndefined();
+    }
+    for (const call of [{ ...astra, provider: 'other' }, { ...astra, speed: 'ultrafast' as const }]) {
+      const totals = a.summarize([call]);
+      expect(totals.cost.unpricedCalls).toBe(1);
+      expect(totals.discountedCost).toBeUndefined();
+    }
+  });
+
+  it('preserves both bounds, partial coverage and exact sums of repeated thirds', () => {
+    const write = event({ model, input: 100000, cached: 0, write: 100000, output: 0, reasoning: 0, total: 100000 });
+    const a = new Analytics([thread('root'), { ...agent, dbTokens: 42 }],
+      [write, { ...write, id: '2' }, { ...write, id: '3' }, sol], [], settings);
+    const totals = a.history()[0].totals;
+    expect(totals.cost).toMatchObject({ low: '5', high: '8', ranged: 300000, unpriced: 42, unpricedCalls: 1 });
+    expect(totals.discountedCost).toEqual({ ...totals.cost, low: '3', high: '4' });
+    expect(a.detail('root')!.agents[0].totals.discountedCost).toBeUndefined();
+  });
+});
+
 describe('calendar and execution time',()=>{
   it('uses local midnight and calendar days',()=>{
     const now=Date.parse('2026-10-22T12:00:00Z');

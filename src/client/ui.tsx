@@ -26,7 +26,14 @@ export function Loading({ label = 'Загрузка данных…' }: { label?
   return <div className="loading" role="status"><span className="spinner" />{label}</div>;
 }
 export function CostDisplay({ totals, large = false }: { totals: Totals; large?: boolean }) {
-  return <><strong className={large ? 'cost-large' : 'money'}>{costValue(totals.cost, totals.calls)}</strong><span className={`cost-note ${totals.cost.unpriced ? 'amber' : ''}`}>{costNote(totals)}</span></>;
+  const original = costValue(totals.cost, totals.calls);
+  return <>
+    {totals.discountedCost ? <span className="cost-pair">
+      <strong className="money" title="Оценка API со скидкой">{costValue(totals.discountedCost, totals.calls)}</strong>
+      <s title="Оценка API без скидки">{original}</s>
+    </span> : <strong className={large ? 'cost-large' : 'money'}>{original}</strong>}
+    <span className={`cost-note ${totals.cost.unpriced ? 'amber' : ''}`}>{costNote(totals)}</span>
+  </>;
 }
 export function Panel({ title, subtitle, actions, children, className = '' }: PropsWithChildren<{ title: string; subtitle?: string; actions?: ReactNode; className?: string }>) {
   return <section className={`panel ${className}`}><div className="panel-heading"><div><h2>{title}</h2>{subtitle && <p>{subtitle}</p>}</div>{actions}</div>{children}</section>;

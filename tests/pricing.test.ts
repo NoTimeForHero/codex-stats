@@ -166,6 +166,21 @@ it('migrates the old price cache and adds missing tiers without overwriting save
   } finally { catalog.close(); }
 });
 
+it('fills gaps in old Astra price caches with bundled Fast rates without replacing saved prices', () => {
+  const dir = temp(), id = 'gpt-6.3-astra';
+  const base = { input: 7, cached: 0.4, write30: 10, write12: 20, output: 40, threshold: null };
+  const read = (accelerated: object) => {
+    fs.writeFileSync(path.join(dir, 'prices-cache.json'), JSON.stringify({
+      schema: 2, checkedAt: Date.now(), updatedAt: Date.now(),
+      models: [{ id, longContextScope: 'request', ...base }], accelerated,
+    }));
+    return new PriceCatalog(dir).snapshot.models.find(price => price.id === id);
+  };
+  expect(read({})).toMatchObject({ input: 7, accelerated: { fast: { input: 16, longRates: { output: 120 } } } });
+  expect(read({ [id]: { fast: { ...base, threshold: 272000, input: 15 } } }))
+    .toMatchObject({ input: 7, accelerated: { fast: { input: 15, longRates: { output: 120 } } } });
+});
+
 it('refreshes tariffs on demand and distinguishes additions, no additions, and download failure', async () => {
   vi.stubGlobal('fetch', vi.fn()
     .mockResolvedValueOnce(Response.json({ [firstModel]: rate }))

@@ -1,3 +1,5 @@
+import type { DiscountOverrides } from './discounts.js';
+
 export const tokenFields = ['input', 'cached', 'write', 'output', 'reasoning', 'total'] as const;
 export type TokenField = typeof tokenFields[number];
 export type Tokens = Record<TokenField, number | null>;
@@ -48,6 +50,7 @@ export interface ImportReport {
 export interface WslSource { distro: string; path: string }
 export interface Settings {
   sourcePath: string; timezone: string; aliases: Record<string, string>;
+  discounts?: DiscountOverrides;
   includeCli?: boolean;
   wsl?: { enabled: boolean; sources: WslSource[] };
 }
@@ -85,7 +88,7 @@ export interface SyncStatus {
 
 export interface Cost { low: string; high: string; unpriced: number; priced: number; ranged: number; unpricedCalls: number }
 export interface Totals extends Tokens {
-  cost: Cost; calls: number; chats: number; uncached: number | null;
+  cost: Cost; discountedCost?: Cost; calls: number; chats: number; uncached: number | null;
   incomplete: number; models: string[];
 }
 export interface SeriesPoint { key: string; label: string; models: Record<string, Totals> }

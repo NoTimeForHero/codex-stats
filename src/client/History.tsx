@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { DateTime } from 'luxon';
-import type { HistoryPage, HistoryRow, ModelModes, ThreadDetail } from '../shared/types';
+import type { HistoryPage, HistoryRow, ModelModes, ThreadDetail, Totals } from '../shared/types';
 import { ApiError, api, query, type Config } from './api';
 import { costNote, costValue, dateTime, duration, exact, speedLabels, speedPresentation, warningLabels } from './format';
 import { FilterSelects, type Filters } from './Overview';
@@ -18,6 +18,19 @@ function ModelNames({ models, modes, fallback, separator = ', ' }: {
   });
 }
 
+function CostHeaders({ showOriginal }: { showOriginal: boolean }) {
+  return <><th>Оценка API</th>{showOriginal && <th>Оценка API без скидки</th>}</>;
+}
+
+function CostCells({ totals, showOriginal }: { totals: Totals; showOriginal: boolean }) {
+  const note = costNote(totals);
+  const warning = totals.cost.unpriced > 0 && <span className="amber"> *</span>;
+  return <>
+    <td title={note}>{costValue(totals.discountedCost ?? totals.cost, totals.calls)}{warning}</td>
+    {showOriginal && <td className="original-cost" title={note}>{costValue(totals.cost, totals.calls)}{warning}</td>}
+  </>;
+}
+
 function Row({ row, timezone, onOpen }: { row: HistoryRow; timezone: string; onOpen: () => void }) {
   return <button className="history-row" onClick={onOpen} aria-label={`Детали: ${row.thread.title}`}>
     <span className="history-main"><span className="history-title">{row.thread.title || 'Без названия'}{row.active && <span className="pill live">Выполняется</span>}</span><span className="history-meta"><span className="project-name" title={row.thread.cwd}>{row.thread.project}</span><span>·</span><span>{dateTime(row.thread.lastMessageAt ?? row.thread.catalogAt, timezone, true)}</span>{row.thread.lastMessageAt === null && <span className="amber">по каталогу</span>}{row.thread.archived && <span className="tag">Архив</span>}{row.children > 0 && <span className="tag">{row.children} подаг.</span>}<Origins origins={row.thread.origins} /></span><span className="history-models"><ModelNames models={row.totals.models} modes={row.modelModes} fallback={row.thread.model || "Модель неизвестна"} separator=" · " />{row.warnings.length > 0 && <span className="warning-dot" title={row.warnings.map(w => warningLabels[w] || w).join(' · ')} aria-label="Неполные данные" />}</span><span className="history-mobile-tokens">{exact(row.totals.total)} токенов за чат</span></span>
@@ -28,6 +41,7 @@ function Row({ row, timezone, onOpen }: { row: HistoryRow; timezone: string; onO
 }
 function Detail({ id, timezone, revision, close }: { id: string; timezone: string; revision: string; close: () => void }) {
   const [data, setData] = useState<ThreadDetail | null>(null);
+  const showOriginal = !!data?.row.totals.discountedCost;
   const [error, setError] = useState('');
   const [retry, setRetry] = useState(0);
   const [tab, setTab] = useState<'turns' | 'models' | 'agents'>('turns');
@@ -64,9 +78,38 @@ function Detail({ id, timezone, revision, close }: { id: string; timezone: strin
       <TokenTable totals={data.row.totals} />
       <p className="fine-print">Время родительских ходов уже включает ожидание подагентов; длительности агентов повторно не прибавлены. Ожидание инструментов и подтверждений внутри хода может входить в измерение.</p>
       <div className="detail-tabs segmented">{([['turns', `Ходы · ${data.turns.length}`], ['models', `Модели · ${data.byModel.length}`], ['agents', `Подагенты · ${data.agents.length}`]] as const).map(([key, label]) => <button key={key} className={tab === key ? 'selected' : ''} aria-pressed={tab === key} onClick={() => setTab(key)}>{label}</button>)}</div>
-      {tab === 'turns' && (data.turns.length ? <div className="table-scroll"><table><thead><tr><th>Начало хода</th><th>Состояние</th><th>Длительность</th><th>Токены</th><th>Модели</th><th>Оценка API</th></tr></thead><tbody>{data.turns.map(turn => <tr key={turn.id}><td>{dateTime(turn.start, timezone, true)}</td><td>{({ inProgress: 'Выполняется', completed: 'Завершён', interrupted: 'Прерван', failed: 'Ошибка' } as Record<string, string>)[turn.status] || turn.status || 'Неизвестно'}</td><td>{duration(turn.duration)}</td><td>{exact(turn.totals.total)}</td><td className="model-cell"><ModelNames models={turn.totals.models} modes={turn.modelModes} fallback="—" /></td><td title={costNote(turn.totals)}>{costValue(turn.totals.cost, turn.totals.calls)}{turn.totals.cost.unpriced > 0 && <span className="amber"> *</span>}</td></tr>)}</tbody></table></div> : <Empty title="Нет данных о ходах">Общий расход может быть известен без детализации длительности.</Empty>)}
-      {tab === 'models' && (data.byModel.length ? <div className="table-scroll"><table><thead><tr><th>Модель</th><th>Все токены</th><th>Вход</th><th>Выход</th><th>Чтение кэша</th><th>Запись кэша</th><th>Оценка API</th></tr></thead><tbody>{data.byModel.map(row => <tr key={row.id}><td className="model-cell"><ModelNames models={[row.name]} modes={data.row.modelModes} fallback="—" /></td><td>{exact(row.totals.total)}</td><td>{exact(row.totals.input)}</td><td>{exact(row.totals.output)}</td><td>{exact(row.totals.cached)}</td><td>{exact(row.totals.write)}</td><td title={costNote(row.totals)}>{costValue(row.totals.cost, row.totals.calls)}{row.totals.cost.unpriced > 0 && <span className="amber"> *</span>}</td></tr>)}</tbody></table></div> : <Empty title="Модели не определены">В журнале нет подробных событий расхода.</Empty>)}
-      {tab === 'agents' && (data.agents.length ? <div className="agent-list">{data.agents.map(agent => <details className="agent-detail" key={agent.thread.id}><summary><span>{agent.thread.title || 'Подагент'}<small><ModelNames models={agent.totals.models} modes={agent.modelModes} fallback="Модель неизвестна" /></small></span><span>{costValue(agent.totals.cost, agent.totals.calls)}</span></summary><Origins origins={agent.thread.origins} /><TokenTable totals={agent.totals} /><p className="fine-print">Собственный расход подагента · время: {duration(agent.duration)} · {costNote(agent.totals)}</p></details>)}</div> : <Empty title="Подагентов нет">В локальных данных не обнаружены дочерние чаты.</Empty>)}
+      {tab === 'turns' && (data.turns.length ? <div className="table-scroll"><table>
+        <thead><tr><th>Начало хода</th><th>Состояние</th><th>Длительность</th><th>Токены</th><th>Модели</th><CostHeaders showOriginal={showOriginal} /></tr></thead>
+        <tbody>{data.turns.map(turn => <tr key={turn.id}>
+          <td>{dateTime(turn.start, timezone, true)}</td>
+          <td>{({ inProgress: 'Выполняется', completed: 'Завершён', interrupted: 'Прерван', failed: 'Ошибка' } as Record<string, string>)[turn.status] || turn.status || 'Неизвестно'}</td>
+          <td>{duration(turn.duration)}</td><td>{exact(turn.totals.total)}</td>
+          <td className="model-cell"><ModelNames models={turn.totals.models} modes={turn.modelModes} fallback="—" /></td>
+          <CostCells totals={turn.totals} showOriginal={showOriginal} />
+        </tr>)}</tbody>
+      </table></div> : <Empty title="Нет данных о ходах">Общий расход может быть известен без детализации длительности.</Empty>)}
+      {tab === 'models' && (data.byModel.length ? <div className="table-scroll"><table>
+        <thead><tr><th>Модель</th><th>Все токены</th><th>Вход</th><th>Выход</th><th>Чтение кэша</th><th>Запись кэша</th><CostHeaders showOriginal={showOriginal} /></tr></thead>
+        <tbody>{data.byModel.map(row => <tr key={row.id}>
+          <td className="model-cell"><ModelNames models={[row.name]} modes={data.row.modelModes} fallback="—" /></td>
+          <td>{exact(row.totals.total)}</td><td>{exact(row.totals.input)}</td><td>{exact(row.totals.output)}</td>
+          <td>{exact(row.totals.cached)}</td><td>{exact(row.totals.write)}</td>
+          <CostCells totals={row.totals} showOriginal={showOriginal} />
+        </tr>)}</tbody>
+      </table></div> : <Empty title="Модели не определены">В журнале нет подробных событий расхода.</Empty>)}
+      {tab === 'agents' && (data.agents.length ? <div className="agent-list">
+        {data.agents.map(agent => <details className="agent-detail" key={agent.thread.id}>
+          <summary>
+            <span>{agent.thread.title || 'Подагент'}<small><ModelNames models={agent.totals.models} modes={agent.modelModes} fallback="Модель неизвестна" /></small></span>
+            {showOriginal ? <span className="agent-costs">
+              <span><small>Оценка API</small>{costValue(agent.totals.discountedCost ?? agent.totals.cost, agent.totals.calls)}</span>
+              <span className="original-cost"><small>Оценка API без скидки</small>{costValue(agent.totals.cost, agent.totals.calls)}</span>
+            </span> : <span>{costValue(agent.totals.cost, agent.totals.calls)}</span>}
+          </summary>
+          <Origins origins={agent.thread.origins} /><TokenTable totals={agent.totals} />
+          <p className="fine-print">Собственный расход подагента · время: {duration(agent.duration)} · {costNote(agent.totals)}</p>
+        </details>)}
+      </div> : <Empty title="Подагентов нет">В локальных данных не обнаружены дочерние чаты.</Empty>)}
       <p className="fine-print">ID чата: <code>{data.row.thread.id}</code> · Полные сообщения и вывод инструментов не сохраняются в индексе статистики.</p>
     </div>}
   </div></div>;

@@ -2,6 +2,7 @@ import { Decimal } from 'decimal.js';
 import { DateTime } from 'luxon';
 import type { Breakdown,Cost,HistoryRow,ModelModes,Overview,Period,Price,PriceSnapshot,SeriesPoint,Settings,Thread,ThreadDetail,Totals,Turn,UsageEvent } from '../shared/types.js';
 import { tokenFields } from '../shared/types.js';
+import { activeDiscounts } from '../shared/discounts.js';
 import { WEEKLY_LIMIT_MINUTES } from './parser.js';
 import { bundledPrices } from './pricing.js';
 import { sessionClient } from './source.js';
@@ -43,11 +44,18 @@ function calculateCost(e:UsageEvent,rate:Price|undefined,forceLong:boolean):Cost
   result.priced=e.total??e.input+e.output;result.ranged=write>0 && rates.write30!==rates.write12 ? result.priced : 0;
   return result;
 }
+function mergeCosts(a:Cost,b:Cost):Cost {
+  return {
+    low:new Money(a.low).add(b.low).toString(),high:new Money(a.high).add(b.high).toString(),
+    priced:a.priced+b.priced,unpriced:a.unpriced+b.unpriced,ranged:a.ranged+b.ranged,unpricedCalls:a.unpricedCalls+b.unpricedCalls,
+  };
+}
 export function mergeTotals(a:Totals,b:Totals):Totals {
   const t={...a};
   for (const k of tokenFields) t[k]=a[k]===null||b[k]===null?null:a[k]!+b[k]!;
   t.uncached=a.uncached===null||b.uncached===null?null:a.uncached+b.uncached;
-  t.cost={low:new Money(a.cost.low).add(b.cost.low).toString(),high:new Money(a.cost.high).add(b.cost.high).toString(),priced:a.cost.priced+b.cost.priced,unpriced:a.cost.unpriced+b.cost.unpriced,ranged:a.cost.ranged+b.cost.ranged,unpricedCalls:a.cost.unpricedCalls+b.cost.unpricedCalls};
+  t.cost=mergeCosts(a.cost,b.cost);
+  if(a.discountedCost||b.discountedCost)t.discountedCost=mergeCosts(a.discountedCost??a.cost,b.discountedCost??b.cost);
   t.calls+=b.calls;t.chats+=b.chats;t.incomplete+=b.incomplete;t.models=[...new Set([...a.models,...b.models])];return t;
 }
 export function periodBounds(period:Period,timezone:string,now=Date.now(),first=now,weeklyStart=now) {
@@ -91,6 +99,33 @@ class Aggregate {
   }
   finish():Totals{return {...this.totals,cost:{...this.totals.cost,low:this.low.toString(),high:this.high.toString()},models:[...this.models],chats:this.chats.size};}
 }
+class HistoryAggregate extends Aggregate {
+  // Pool requests with the same divisor before dividing to avoid summing rounded thirds.
+  private eligible?: Map<number, { low: Decimal; high: Decimal }>;
+
+  add(event: PreparedEvent, divisor?: number) {
+    super.add(event);
+    if (!divisor || event.high.isZero()) return;
+    this.eligible ??= new Map();
+    const previous = this.eligible.get(divisor);
+    this.eligible.set(divisor, {
+      low: event.low.add(previous?.low ?? 0),
+      high: event.high.add(previous?.high ?? 0),
+    });
+  }
+
+  finish(): Totals {
+    const totals = super.finish();
+    if (!this.eligible) return totals;
+    let low = new Money(totals.cost.low), high = new Money(totals.cost.high);
+    for (const [divisor, amount] of this.eligible) {
+      low = low.minus(amount.low).plus(amount.low.div(divisor));
+      high = high.minus(amount.high).plus(amount.high.div(divisor));
+    }
+    totals.discountedCost = { ...totals.cost, low: low.toString(), high: high.toString() };
+    return totals;
+  }
+}
 const modelName=(e:UsageEvent)=>e.model||'Неизвестная модель';
 const lastMessage=(t:Thread)=>t.lastMessageAt??t.catalogAt;
 function requestModes(events:UsageEvent[]):ModelModes {
@@ -112,8 +147,10 @@ export class Analytics {
   private summaries=new Map<string,{totals:Totals;modelModes:ModelModes}>();
   private prepared=new WeakMap<UsageEvent,PreparedEvent>();private longSessions=new Set<string>();
   private readonly rates:ReadonlyMap<string,Price>;
+  private readonly discounts:ReadonlyMap<string,number>;
   constructor(threads:Thread[],events:UsageEvent[],turns:Turn[],public settings:Settings,readonly prices:PriceSnapshot=bundledPrices,readonly weeklyResetAt:number|null=null){
     this.rates=prices===bundledPrices ? bundledRates : indexPrices(prices);
+    this.discounts=activeDiscounts(settings.discounts);
     this.threads=new Map(threads.map(t=>[t.id,t]));this.events=[...events].sort((a,b)=>a.at-b.at);this.turns=turns;
     for(const t of threads){
       const root=this.root(t.id),list=this.members.get(root)||[];
@@ -159,12 +196,15 @@ export class Analytics {
     const prepared={totals,low:new Money(cost.low),high:new Money(cost.high),root:this.root(e.threadId)};
     this.prepared.set(e,prepared);return prepared;
   }
+  private addHistory(total:HistoryAggregate,e:UsageEvent) {
+    total.add(this.prepare(e),e.model ? this.discounts.get(e.model) : undefined);
+  }
   summarize(events:UsageEvent[]):Totals {
-    const total=new Aggregate();for(const e of events)total.add(this.prepare(e));return total.finish();
+    const total=new HistoryAggregate();for(const e of events)this.addHistory(total,e);return total.finish();
   }
   grouped(events:UsageEvent[],group:(e:UsageEvent)=>[string,string]):Breakdown[] {
-    const map=new Map<string,{name:string;total:Aggregate}>();
-    for(const e of events){const[id,name]=group(e);const entry=map.get(id)||{name,total:new Aggregate()};entry.total.add(this.prepare(e));map.set(id,entry);}
+    const map=new Map<string,{name:string;total:HistoryAggregate}>();
+    for(const e of events){const[id,name]=group(e);const entry=map.get(id)||{name,total:new HistoryAggregate()};this.addHistory(entry.total,e);map.set(id,entry);}
     return [...map].map(([id,v])=>({id,name:v.name,totals:v.total.finish()})).sort((a,b)=>new Decimal(b.totals.cost.low).cmp(a.totals.cost.low)||(b.totals.total??0)-(a.totals.total??0));
   }
   private matchEvent(e:UsageEvent,f:Filters) {

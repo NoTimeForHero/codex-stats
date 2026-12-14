@@ -2,16 +2,29 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { DateTime } from 'luxon';
+import { discounts, type DiscountOverrides } from '../shared/discounts.js';
 import type { Settings } from '../shared/types.js';
 import { validWslDistro } from './wsl.js';
 
 export const defaultSource = () => path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
 export const dataDir = () => path.resolve(process.env.CODEX_STATS_DATA_DIR || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), '.local', 'share'), 'CodexStats'));
+function discountOverrides(value: unknown = {}, strict = false): DiscountOverrides {
+  const result: DiscountOverrides = Object.fromEntries(discounts.map(rule => [rule.id, null]));
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    if (strict) throw new Error('Неверные настройки скидок');
+    return result;
+  }
+  for (const [id, state] of Object.entries(value)) {
+    if (Object.hasOwn(result, id) && (state === null || typeof state === 'boolean')) result[id] = state;
+    else if (strict) throw new Error('Неверная скидка или её состояние');
+  }
+  return result;
+}
 export function loadSettings(dir = dataDir()): Settings {
   fs.mkdirSync(dir, { recursive: true });
   let saved: Partial<Settings> = {};
   if (fs.existsSync(path.join(dir, 'settings.json'))) saved = JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8'));
-  return { sourcePath: defaultSource(), timezone: 'Europe/Moscow', aliases: {}, includeCli: true, wsl: { enabled: true, sources: [] }, ...saved };
+  return { sourcePath: defaultSource(), timezone: 'Europe/Moscow', aliases: {}, includeCli: true, wsl: { enabled: true, sources: [] }, ...saved, discounts: discountOverrides(saved.discounts) };
 }
 export function validateSettings(raw: unknown): Settings {
   if (!raw || typeof raw !== 'object') throw new Error('Настройки должны быть объектом');
@@ -32,7 +45,7 @@ export function validateSettings(raw: unknown): Settings {
     const key=source.distro.toLowerCase()+':'+(source.path?path.posix.normalize(source.path).replace(/\/$/,'')||'/':'');
     if(seen.has(key))throw new Error('Источник WSL указан дважды');seen.add(key);
   }
-  return { sourcePath: path.resolve(s.sourcePath), timezone: s.timezone, aliases: { ...s.aliases }, includeCli: s.includeCli ?? true, wsl:{enabled:wsl.enabled,sources:wsl.sources.map(s=>({...s,path:s.path?path.posix.normalize(s.path).replace(/\/$/,'')||'/':''}))} };
+  return { sourcePath: path.resolve(s.sourcePath), timezone: s.timezone, aliases: { ...s.aliases }, discounts: discountOverrides(s.discounts, true), includeCli: s.includeCli ?? true, wsl:{enabled:wsl.enabled,sources:wsl.sources.map(s=>({...s,path:s.path?path.posix.normalize(s.path).replace(/\/$/,'')||'/':''}))} };
 }
 export function saveSettings(settings: Settings, dir = dataDir()) {
   fs.writeFileSync(path.join(dir, 'settings.json.tmp'), JSON.stringify(settings, null, 2), { mode: 0o600 });

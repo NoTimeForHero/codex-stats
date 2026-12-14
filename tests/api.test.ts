@@ -1,4 +1,4 @@
-import { afterEach,describe,it,expect } from 'vitest';
+import { afterEach,describe,it,expect,vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -96,6 +96,50 @@ describe('local HTTP boundary',()=>{
       expect(await overview('7')).toMatchObject({totals:{total:190,calls:4}});
       expect(engine.analytics.overview('week',{},restartedAt+7*day)).toMatchObject({weeklyResetAt:null,series:[],totals:{calls:0}});
     }finally{await app.close();}
+  });
+  it('applies history discounts on save, keeps overrides after rebuilding and restores the default', async () => {
+    const directory = temp(), sourcePath = temp();
+    const settings = { sourcePath, timezone: 'Europe/Moscow', aliases: {}, wsl: { enabled: false, sources: [] } };
+    saveSettings(settings, directory);
+    const line = (type: string, payload: unknown) => JSON.stringify({ type, payload, timestamp: '2026-10-22T09:00:00Z' }) + '\n';
+    fs.mkdirSync(path.join(sourcePath, 'sessions'));
+    fs.writeFileSync(path.join(sourcePath, 'sessions', 'rollout.jsonl'),
+      line('session_meta', { id: 'task', originator: 'Codex Desktop', source: 'vscode', model_provider: 'openai' }) +
+      line('turn_context', { turn_id: 'turn', model: 'gpt-6.3-astra' }) +
+      line('token_usage_record', { response_id: 'one', usage: { input_tokens: 0, cached_input_tokens: 0,
+        cache_write_input_tokens: 0, output_tokens: 225000, reasoning_output_tokens: 0 } }));
+    await collectSources(settings, directory);
+    const { app, engine } = await createApp({ directory, autoStart: false, serveClient: false });
+    const headers = { host: '127.0.0.1:3210' };
+    const get = async (url: string) => (await app.inject({ url, headers })).json();
+    const save = (discounts: unknown) => app.inject({ method: 'POST', url: '/api/settings', headers, payload: { ...settings, discounts } });
+    const totals = async () => (await get('/api/history')).items[0].totals;
+    const sync = vi.spyOn(engine, 'sync').mockReturnValue(true);
+    try {
+      expect((await get('/api/config')).settings.discounts).toMatchObject({ 'astra-6.3': null });
+      expect(await totals()).toMatchObject({ cost: { low: '9' }, discountedCost: { low: '3' } });
+      for (const invalid of [[], null, { 'astra-6.3': 'false' }, { unknown: true }]) {
+        expect((await save(invalid)).statusCode).toBe(400);
+      }
+      expect((await save({ 'astra-6.3': false })).statusCode).toBe(200);
+      expect(sync).not.toHaveBeenCalled();
+      expect((await totals()).discountedCost).toBeUndefined();
+      expect((await get('/api/thread/task')).row.totals).toEqual(await totals());
+      expect((await app.inject({ url: '/api/rebuild', method: 'POST', headers, payload: {} })).statusCode).toBe(200);
+      expect(sync).toHaveBeenCalledOnce();
+      await collectSources(engine.settings, directory);
+      engine.reload();
+      const restarted = new Engine(directory);
+      try {
+        expect(restarted.settings.discounts).toMatchObject({ 'astra-6.3': false });
+        expect(restarted.history({}).items[0].totals.discountedCost).toBeUndefined();
+      } finally { await restarted.close(); }
+      for (const state of [true, null]) {
+        expect((await save({ 'astra-6.3': state })).statusCode).toBe(200);
+        expect((await totals()).discountedCost.low).toBe('3');
+        expect((await get('/api/config')).settings.discounts['astra-6.3']).toBe(state);
+      }
+    } finally { await app.close(); }
   });
   it('keeps old settings and data if a new source index cannot be prepared',async()=>{
     const directory=temp(),source=temp(),engine=new Engine(directory),before=structuredClone(engine.settings);

@@ -1,13 +1,25 @@
 {
-  "version": "2026-10-22-standard-terra-2026-10-26",
-  "verifiedAt": "2026-10-22",
+  "version": "2026-10-22-standard-terra-2026-10-26-astra-6.3-2026-12-14",
+  "verifiedAt": "2026-12-14",
   "currency": "USD",
   "scenario": "Standard / Fast / Ultrafast",
   "source": "https://developers.openai.com/api/docs/pricing",
-  "note": "Вся история пересчитана по этому снимку цен. Тариф GPT-6.1 Terra добавлен по данным OpenAI от 26.10.2026; остальные тарифы сохранены из снимка от 22.10.2026. Инструменты, налоги и региональные надбавки не включены. При неизвестном времени жизни записи кэша показан диапазон 30 минут — 12 часов.",
+  "note": "Встроенные тарифы GPT-6.3 Astra сверены с OpenAI 14.12.2026, GPT-6.1 Terra — 26.10.2026. Остальные встроенные тарифы сохранены из снимка от 22.10.2026. Инструменты, налоги и региональные надбавки не включены.",
   "longContextNote": "При входе более 272 000 токенов тариф входа и кэша умножается на 2, выхода — на 1,5. Для GPT-5.5 правило относится ко всем запросам этой модели за сессию; для остальных моделей — к отдельному запросу.",
   "longContextSource": "https://developers.openai.com/api/docs/models/gpt-5.5",
   "models": [
+    {
+      "id": "gpt-6.3-astra", "longContextScope": "request", "threshold": 272000,
+      "input": 8, "cached": 0.4, "write30": 10, "write12": 20, "output": 40,
+      "longRates": { "input": 16, "cached": 0.8, "write30": 20, "write12": 40, "output": 60 },
+      "accelerated": {
+        "fast": {
+          "threshold": 272000,
+          "input": 16, "cached": 0.8, "write30": 20, "write12": 40, "output": 80,
+          "longRates": { "input": 32, "cached": 1.6, "write30": 40, "write12": 80, "output": 120 }
+        }
+      }
+    },
     { "id": "gpt-6.1-sol", "input": 2, "cached": 0.1, "write30": 2.5, "write12": 5, "output": 10, "threshold": 272000, "longContextScope": "request" },
     { "id": "gpt-6.1-terra", "input": 1, "cached": 0.05, "write30": 1.25, "write12": 2.5, "output": 5, "threshold": 272000, "longContextScope": "request" },
     { "id": "gpt-6-sol", "input": 2, "cached": 0.2, "write30": 2.5, "write12": 5, "output": 10, "threshold": 272000, "longContextScope": "request" },

@@ -1,5 +1,6 @@
 import { Worker } from 'node:worker_threads';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { HistoryPage,HistoryRow,Overview,Period,PriceSnapshot,Settings,SyncStatus } from '../shared/types.js';
 import { Analytics,type Filters } from './analytics.js';
 import { dataDir,loadSettings,saveSettings } from './config.js';
@@ -102,11 +103,13 @@ export class Engine {
     return true;
   }
   updateSettings(settings:Settings){
-    if(this.worker)throw new HttpError(409,'Дождитесь завершения импорта перед изменением настроек.');
+    const discountsOnly=isDeepStrictEqual({...this.settings,discounts:settings.discounts},settings);
+    if(this.worker&&!discountsOnly)throw new HttpError(409,'Дождитесь завершения импорта перед изменением настроек.');
     // Prepare the complete new snapshot before saving/publishing its label.
     // A damaged destination index must never relabel old data as another source.
     const next=this.readState(settings);
-    saveSettings(settings,this.directory);this.settings=settings;this.pager.clear();this.publish(next);this.sync();
+    saveSettings(settings,this.directory);this.settings=settings;this.pager.clear();this.publish(next);
+    if(!discountsOnly)this.sync();
   }
   rebuild(){
     if(this.worker)throw new HttpError(409,'Дождитесь завершения текущего импорта.');

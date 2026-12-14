@@ -175,17 +175,29 @@ export class PriceCatalog {
   }
 
   get snapshot(): PriceSnapshot {
+    if (!this.cache.models.length && !Object.keys(this.cache.accelerated).length) return bundledPrices;
     const models = new Map(bundledPrices.models.map(price => [price.id, price]));
     // Keep the earliest saved record for an ID. A new bundled release fills
     // gaps left by existing installations without repricing their models.
-    for (const price of this.cache.models) models.set(price.id, price);
-    if (!this.cache.models.length && !Object.keys(this.cache.accelerated).length) return bundledPrices;
+    for (const price of this.cache.models) {
+      const accelerated = models.get(price.id)?.accelerated;
+      models.set(price.id, accelerated ? { ...price, accelerated } : price);
+    }
     return {
       ...bundledPrices,
       version: `${bundledPrices.version}+litellm-${this.cache.updatedAt}`,
       liteLlmUpdatedAt: this.cache.updatedAt,
-      models: [...models.values()].map(price => Object.hasOwn(this.cache.accelerated, price.id)
-        ? { ...price, accelerated: this.cache.accelerated[price.id] } : price),
+      models: [...models.values()].map(price => {
+        if (!Object.hasOwn(this.cache.accelerated, price.id)) return price;
+        const accelerated = { ...price.accelerated };
+        for (const mode of acceleratedModes) {
+          const saved = this.cache.accelerated[price.id][mode], fallback = accelerated[mode];
+          if (!saved) continue;
+          accelerated[mode] = !saved.longRates && fallback?.longRates && saved.threshold === fallback.threshold
+            ? { ...saved, longRates: fallback.longRates } : saved;
+        }
+        return { ...price, accelerated };
+      }),
     };
   }
 

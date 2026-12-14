@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { discounts, type DiscountOverrides } from '../shared/discounts';
 import type { Settings as UserSettings } from '../shared/types';
 import { api, type Config, type Status, type WslDiscovery } from './api';
 import { dateTime, duration, exact, speedLabels } from './format';
@@ -35,6 +36,9 @@ export function Settings({ config, status, onSaved, onSync, onRefreshPrices, upd
   updates: DesktopUpdates; appVersion: string; packageVersion: string;
 }) {
   const [tab, setTab] = useState<'general' | 'prices' | 'diagnostics'>('general');
+  const [discountEdits, setDiscountEdits] = useState<DiscountOverrides>({});
+  const overrides = { ...config.settings.discounts, ...discountEdits };
+  const discountsChanged = discounts.some(({ id }) => overrides[id] !== config.settings.discounts?.[id]);
   const [sourcePath, setSourcePath] = useState(config.settings.sourcePath), [timezone, setTimezone] = useState(config.settings.timezone);
   const [aliases, setAliases] = useState(Object.entries(config.settings.aliases).map(([from, to]) => ({ from, to })));
   const [includeCli, setIncludeCli] = useState(config.settings.includeCli !== false);
@@ -58,6 +62,14 @@ export function Settings({ config, status, onSaved, onSync, onRefreshPrices, upd
     catch (e) { setWslError((e as Error).message); }
     finally { setDiscovering(false); }
   }
+  async function persist(settings: UserSettings, message: string) {
+    setSaving(true); setError(''); setSaved('');
+    try {
+      const response = await api<{ settings: UserSettings }>('settings', settings);
+      await onSaved(response.settings);
+      setSaved(message);
+    } catch (e) { setError((e as Error).message); } finally { setSaving(false); }
+  }
   async function save(event: React.FormEvent) {
     event.preventDefault(); setError(''); setSaved('');
     const normalized: Record<string, string> = {};
@@ -73,11 +85,8 @@ export function Settings({ config, status, onSaved, onSync, onRefreshPrices, upd
     if (sources.some(source => !source.distro)) { setError('Укажите имя каждого дистрибутива WSL.'); return; }
     if (new Set(sources.map(source => `${source.distro.toLowerCase()}\0${source.path}`)).size !== sources.length) { setError('Один источник WSL указан несколько раз.'); return; }
     try { new Intl.DateTimeFormat('ru-RU', { timeZone: timezone }).format(); } catch { setError('Укажите существующий часовой пояс IANA, например Europe/Moscow.'); return; }
-    setSaving(true);
-    try {
-      const response = await api<{ settings: UserSettings }>('settings', { sourcePath: sourcePath.trim(), timezone, aliases: normalized, includeCli, wsl: { enabled: wslEnabled, sources } });
-      await onSaved(response.settings); setSaved('Настройки сохранены. Показатели пересчитаны; источники обновятся при следующем импорте.');
-    } catch (e) { setError((e as Error).message); } finally { setSaving(false); }
+    await persist({ ...config.settings, sourcePath: sourcePath.trim(), timezone, aliases: normalized, includeCli, wsl: { enabled: wslEnabled, sources } },
+      'Настройки сохранены. Показатели пересчитаны. Источники обновятся при следующем импорте.');
   }
   async function rebuild() {
     setRebuilding(true); setError(''); setSaved(''); setConfirmRebuild(false);
@@ -127,6 +136,33 @@ export function Settings({ config, status, onSaved, onSync, onRefreshPrices, upd
       <div className="save-settings"><span className="fine-print">Настройки хранятся на этом компьютере.</span><button className="button primary" type="submit" disabled={saving}>{saving ? 'Сохраняем…' : 'Сохранить настройки'}</button></div>
     </form>}
     {tab === 'prices' && <>
+      <Panel title="Скидки подписки ChatGPT" subtitle="Скидки действуют на всю историю чатов. На странице «Обзор» всегда показана полная стоимость по тарифам API.">
+        <div className="discount-settings">
+          <div className="discount-options">
+            {discounts.map(rule => {
+              const state = overrides[rule.id] ?? null;
+              const label = state === null
+                ? (rule.enabledByDefault ? 'Не задана · По умолчанию включена' : 'Не задана · По умолчанию выключена')
+                : (state ? 'Включена' : 'Выключена');
+              return <label className="checkbox-field discount-option" key={rule.id}>
+                <input type="checkbox" checked={state === true} disabled={saving}
+                  ref={input => { if (input) input.indeterminate = state === null; }}
+                  onChange={() => {
+                    setSaved('');
+                    setDiscountEdits(previous => ({ ...previous, [rule.id]: state === null ? true : state ? false : null }));
+                  }} />
+                <span><strong>{rule.name}</strong> <span className="pill">Тариф API ÷ {rule.divisor}</span>
+                  <small aria-live="polite">{label}</small>
+                </span>
+              </label>;
+            })}
+          </div>
+          <button type="button" className="button primary" disabled={!discountsChanged || saving}
+            onClick={() => void persist({ ...config.settings, discounts: overrides }, 'Скидки сохранены. Стоимость в истории чатов пересчитана.')}>
+            {saving ? 'Сохраняем…' : 'Сохранить скидки'}
+          </button>
+        </div>
+      </Panel>
       <Panel title="Снимок тарифов API" subtitle={`${config.prices.scenario} · ${config.prices.currency} за 1 млн токенов`} actions={<div className="price-actions">
         <button className="button small" type="button" onClick={() => void refreshPrices()} disabled={refreshingPrices}>
           {refreshingPrices ? <><span className="spinner" aria-hidden="true" />Проверяем LiteLLM…</> : <><Icon name="refresh" size={15} />Обновить тарифы</>}
