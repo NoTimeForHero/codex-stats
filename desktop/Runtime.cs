@@ -201,7 +201,16 @@ namespace CodexStats.Desktop
                 cancel.ThrowIfCancellationRequested();
                 File.WriteAllText(Path.Combine(staging, ".ready.json"), Json.Write(new { payloadHash = hash, lockHash = lockHash, abi = node.Abi, nodeVersion = node.Version, installedAt = DateTime.UtcNow.ToString("o") }), new UTF8Encoding(false));
                 if (Directory.Exists(runtime)) RemoveOwned(root, runtime);
-                Directory.Move(staging, runtime); log.Write("install-complete", runtime);
+                // Windows may briefly retain a handle on the freshly checked native module.
+                for (int attempt = 0; ; attempt++)
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    try { Directory.Move(staging, runtime); break; }
+                    catch (IOException) { if (attempt >= 8 || Directory.Exists(runtime)) throw; }
+                    catch (UnauthorizedAccessException) { if (attempt >= 8 || Directory.Exists(runtime)) throw; }
+                    await Task.Delay(250, cancel);
+                }
+                log.Write("install-complete", runtime);
                 return runtime;
             }
             catch

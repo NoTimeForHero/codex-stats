@@ -1,10 +1,11 @@
 [CmdletBinding()]
-param([switch]$SkipWebBuild)
+param([switch]$SkipWebBuild, [switch]$Preview)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $taskRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $taskDist = Join-Path $taskRoot 'dist\desktop'
+if ($Preview) { $taskDist = Join-Path $taskRoot 'dist\desktop-preview' }
 $taskVersion = '1.0.4258.31'
 $taskSdkHash = '56f7f4b8bf9aee4b8efefbbdd4f67d5f74ebd1b100ed0806da71bf76af481aa9'
 $taskCache = Join-Path $taskRoot '.local\desktop-sdk'
@@ -65,6 +66,7 @@ try {
     Copy-Item -LiteralPath $taskCore, $taskForms -Destination $taskDist -Force
     Copy-Item -LiteralPath (Join-Path $taskSdk 'runtimes\win-x64\native\WebView2Loader.dll') -Destination $taskDist -Force
     Copy-Item -LiteralPath (Join-Path $taskRoot 'desktop\CodexStats.exe.config') -Destination $taskDist -Force
+    Copy-Item -LiteralPath (Join-Path $taskRoot 'desktop\Autostart.ps1') -Destination $taskDist -Force
     New-Item -ItemType Directory -Force -Path (Join-Path $taskDist 'licenses') | Out-Null
     Copy-Item -LiteralPath (Join-Path $taskSdk 'LICENSE.txt') -Destination (Join-Path $taskDist 'licenses\WebView2-LICENSE.txt') -Force
     New-Item -ItemType Directory -Force -Path (Join-Path $taskDist 'splash') | Out-Null

@@ -1,8 +1,9 @@
 [CmdletBinding()]
 param(
     [switch]$SkipBuild,
+    [switch]$Preview,
     [ValidatePattern('\A(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})\z')]
-    [string]$MinLauncherVersion = '0.3.0'
+    [string]$MinLauncherVersion = '0.4.0'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -10,6 +11,7 @@ Set-StrictMode -Version Latest
 $taskRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $taskDistRoot = [IO.Path]::GetFullPath((Join-Path $taskRoot 'dist'))
 $taskDesktop = Join-Path $taskDistRoot 'desktop'
+if ($Preview) { $taskDesktop = Join-Path $taskDistRoot 'desktop-preview' }
 $taskApp = [IO.Path]::GetFullPath((Join-Path $taskDesktop 'app'))
 $taskUtf8 = New-Object Text.UTF8Encoding($false)
 
@@ -29,7 +31,9 @@ function Get-TextSha256([string]$Value) {
     finally { $taskSha.Dispose() }
 }
 if (-not $SkipBuild) {
-    & powershell.exe -NoProfile -File (Join-Path $PSScriptRoot 'build-desktop.ps1')
+    $buildOptions = @()
+    if ($Preview) { $buildOptions += '-Preview' }
+    & powershell.exe -NoProfile -File (Join-Path $PSScriptRoot 'build-desktop.ps1') @buildOptions
     if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed.' }
 }
 if (-not (Test-Path -LiteralPath (Join-Path $taskDesktop 'CodexStats.exe'))) { throw 'Build the desktop host before packaging.' }
@@ -64,6 +68,7 @@ $taskManifest = [ordered]@{
 }
 [IO.File]::WriteAllText((Join-Path $taskApp 'desktop-manifest.json'), ($taskManifest | ConvertTo-Json), $taskUtf8)
 $taskZipPath = Join-Path $taskDistRoot ("CodexStats-" + $taskPackageInfo.version + '-win-x64.zip')
+if ($Preview) { $taskZipPath = Join-Path $taskDistRoot ("CodexStats-" + $taskPackageInfo.appVersion + '-preview-win-x64.zip') }
 Compress-Archive -Path (Join-Path $taskDesktop '*') -DestinationPath $taskZipPath -Force
 $taskPayloadBytes = (Get-ChildItem -LiteralPath $taskDesktop -Recurse -File | Measure-Object -Property Length -Sum).Sum
 Write-Host "Ready to run: $taskDesktop\CodexStats.exe"

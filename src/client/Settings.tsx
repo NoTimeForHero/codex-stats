@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { RemoteSettings } from './RemoteSettings';
 import { discounts, type DiscountOverrides } from '../shared/discounts';
 import type { Settings as UserSettings } from '../shared/types';
 import { api, type Config, type Status, type WslDiscovery } from './api';
@@ -35,7 +36,7 @@ export function Settings({ config, status, onSaved, onSync, onRefreshPrices, upd
   onSync: () => Promise<void>; onRefreshPrices: () => Promise<boolean>;
   updates: DesktopUpdates; appVersion: string; packageVersion: string;
 }) {
-  const [tab, setTab] = useState<'general' | 'prices' | 'diagnostics'>('general');
+  const [tab, setTab] = useState<'general' | 'remote' | 'prices' | 'diagnostics'>('general');
   const [discountEdits, setDiscountEdits] = useState<DiscountOverrides>({});
   const overrides = { ...config.settings.discounts, ...discountEdits };
   const discountsChanged = discounts.some(({ id }) => overrides[id] !== config.settings.discounts?.[id]);
@@ -107,8 +108,9 @@ export function Settings({ config, status, onSaved, onSync, onRefreshPrices, upd
   }
   return <div className="view-content">
     <section className="history-intro"><div><h1>Настройки и данные</h1><p>Источники Windows и WSL, прозрачные тарифы и качество импорта.</p></div></section>
-    <div className="segmented settings-tabs">{([['general', 'Основное'], ['prices', 'Тарифы API'], ['diagnostics', 'Диагностика']] as const).map(([key, label]) => <button key={key} className={tab === key ? 'selected' : ''} onClick={() => setTab(key)} aria-pressed={tab === key}>{label}{key === 'diagnostics' && report && (report.issues.length > 0 || report.missing > 0) && <span className="warning-dot" />}</button>)}</div>
+    <div className="segmented settings-tabs">{([['general', 'Основное'], ['remote', 'Удалённый сервер'], ['prices', 'Тарифы API'], ['diagnostics', 'Диагностика']] as const).map(([key, label]) => <button key={key} className={tab === key ? 'selected' : ''} onClick={() => setTab(key)} aria-pressed={tab === key}>{label}{key === 'diagnostics' && report && (report.issues.length > 0 || report.missing > 0) && <span className="warning-dot" />}</button>)}</div>
     {error && <ErrorBox message={error} />}{saved && <div className="notice success" role="status"><Icon name="check" /><span>{saved}</span></div>}
+    {tab === 'remote' && <RemoteSettings config={config} status={status} refresh={()=>onSaved(config.settings)} sync={onSync}/>}
     {tab === 'general' && <UpdateSettings updates={updates} appVersion={appVersion} packageVersion={packageVersion} timezone={config.settings.timezone} />}
     {tab === 'general' && <form onSubmit={event => void save(event)} className="settings-form">
       <Panel title="Windows и календарь" subtitle="Источники читаются без изменений. Полные сообщения в индекс не копируются.">

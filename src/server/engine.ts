@@ -7,6 +7,7 @@ import { dataDir,loadSettings,saveSettings } from './config.js';
 import { hash } from './parser.js';
 import { PriceCatalog } from './pricing.js';
 import { clearSources, readSources } from './sources.js';
+import { Remote } from './remote.js';
 
 export class HttpError extends Error {
   constructor(public statusCode:number,message:string){super(message);}
@@ -44,10 +45,16 @@ export class Engine {
   private overviewCache=new Map<string,{at:number;value:Overview}>();
   private timer:ReturnType<typeof setInterval>|null=null;
   private seen=Date.now();
+  readonly remote:Remote;
+  private background=process.env.CODEX_STATS_TRAY==='1';
+  private lastImport=0;
+  private lastExchange=0;
+  private forceExchange=false;
   private readonly priceCatalog:PriceCatalog;
   private indexVersion='';
   constructor(readonly directory=dataDir()){
     this.settings=loadSettings(directory);
+    this.remote=new Remote(directory);
     this.priceCatalog=new PriceCatalog(directory);
     this.analytics=new Analytics([],[],[],this.settings,this.priceCatalog.snapshot);
     this.reload();
@@ -73,15 +80,29 @@ export class Engine {
     this.publish({version:this.indexVersion,analytics,report:this.statusValue.report});
   }
   reload(){this.publish(this.readState(this.settings));}
-  status(){this.seen=Date.now();return structuredClone(this.statusValue);}
+  get view(){return this.remote.view(this.analytics);}
+  status(tray=false){
+    if(!tray)this.seen=Date.now();
+    return {...structuredClone(this.statusValue),dataVersion:this.statusValue.dataVersion+'-'+this.remote.version,remote:this.remote.status()};
+  }
+  tray(background:boolean){
+    this.background=background;
+    if(!background){this.seen=Date.now();this.sync(true);}
+  }
   start(){
     this.priceCatalog.start(this.applyPrices);
     this.sync();
-    this.timer=setInterval(()=>{if(Date.now()-this.seen<60000)this.sync();},15000);
+    this.timer=setInterval(()=>{
+      if(this.background||Date.now()-this.seen>=60000){
+        if((this.background||this.remote.enabled)&&Date.now()-this.lastImport>=59500)this.sync();
+      }else this.sync();
+    },15000);
     this.timer.unref();
   }
-  sync():boolean {
+  sync(manual=false):boolean {
+    this.forceExchange ||= manual;
     if(this.worker)return false;
+    this.lastImport=Date.now();
     this.statusValue={...this.statusValue,running:true,phase:'Подготовка',completed:0,total:0,lastError:null};
     const worker=new Worker(new URL('./collector-worker.js',import.meta.url),{workerData:{settings:this.settings,directory:this.directory}});
     this.worker=worker;let done=false;
@@ -90,7 +111,16 @@ export class Engine {
         this.statusValue.completed=message.completed;this.statusValue.total=message.total;this.statusValue.phase=message.phase;
       }else if(message.type==='done'){
         done=true;
-        try{this.reload();this.statusValue.lastError=message.failed?'Некоторые источники недоступны. Сохранённые данные показаны; подробности в диагностике.':message.discoveryError?'Не удалось проверить WSL. Сохранённые источники остаются в статистике.':null;this.statusValue.phase='Данные обновлены';}
+        try{
+          this.reload();
+          this.statusValue.lastError=message.failed?'Некоторые источники недоступны. Сохранённые данные показаны; подробности в диагностике.':message.discoveryError?'Не удалось проверить WSL. Сохранённые источники остаются в статистике.':null;
+          this.statusValue.phase='Данные обновлены';
+          if(this.remote.enabled&&(this.forceExchange||this.lastImport-this.lastExchange>=59500)){
+            this.lastExchange=this.lastImport;
+            void this.remote.sync(this.analytics,this.forceExchange||!this.background,!message.failed&&!message.discoveryError);
+          }
+          this.forceExchange=false;
+        }
         catch{this.statusValue.lastError='Индекс не удалось прочитать. Повторите обновление.';}
       }else if(message.type==='error'){
         done=true;this.statusValue.lastError=message.error;this.statusValue.phase='Ошибка импорта';
@@ -131,16 +161,17 @@ export class Engine {
     catch{throw new HttpError(503,'Не удалось обновить тарифы из LiteLLM. Повторите попытку.');}
   }
   overview(period:Period,filter:Filters,discounts=false){
-    const key=hash({period,filter,discounts}),old=this.overviewCache.get(key),now=Date.now();
+    const key=hash({period,filter,discounts,remote:this.remote.version}),old=this.overviewCache.get(key),now=Date.now();
     if(old&&now-old.at<10000&&(!old.value.weeklyResetAt||now<old.value.weeklyResetAt))return old.value;
-    const value=this.analytics.overview(period,filter,now,discounts);
+    const value=this.view.overview(period,filter,now,discounts);
     if(this.overviewCache.size>64)this.overviewCache.clear();
     this.overviewCache.set(key,{at:now,value});return value;
   }
-  history(filter:Filters,cursor?:string){return this.pager.page(filter,()=>this.analytics.history(filter),this.statusValue.report?.revision||0,cursor);}
+  history(filter:Filters,cursor?:string){return this.pager.page(filter,()=>this.view.history(filter),this.statusValue.report?.revision||0,cursor);}
   async close(){
     this.priceCatalog.close();
     if(this.timer)clearInterval(this.timer);
     const worker=this.worker;this.worker=null;if(worker)await worker.terminate();
+    await this.remote.close();
   }
 }

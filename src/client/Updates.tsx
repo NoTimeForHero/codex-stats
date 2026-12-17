@@ -28,6 +28,10 @@ export function dashboardLoaded() {
   desktopBridge()?.postMessage({ type: 'dashboard-ready' });
 }
 
+export function notifyTraySettings() {
+  desktopBridge()?.postMessage({ type: 'tray-settings' });
+}
+
 export function useDesktopUpdates(dashboardReady: boolean) {
   const [status, setStatus] = useState<UpdateStatus | null>(null);
   const [log, setLog] = useState<UpdateLog | null>(null);

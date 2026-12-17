@@ -24,7 +24,8 @@ function BreakdownPanel({ title, rows, metric, onFilter }: { title: string; rows
     {!rows.length ? <p className="muted compact-empty">Нет данных за этот период</p> : <div className="breakdown-list">{rows.slice(0, 8).map((row, index) => <button key={row.id} className="breakdown-item" onClick={() => onFilter(row.id)} title={`Показать ${row.name}`}><div className="breakdown-top"><span className="breakdown-name"><i style={{ backgroundColor: palette[index % palette.length] }} />{row.name}</span><span>{metric === 'cost' ? costValue(row.totals.cost, row.totals.calls) : compact(row.totals[metric])}</span></div><span className="bar-track"><span style={{ width: `${Math.max(1, value(row.totals) / max * 100)}%`, backgroundColor: palette[index % palette.length] }} /></span>{row.totals.cost.unpriced > 0 && metric === 'cost' && <small className="amber">{costNote(row.totals)}</small>}</button>)}</div>}
   </Panel>;
 }
-export function Overview({ config, filters, setFilters, revision, onDay, onDiscountsSaved }: {
+export function Overview({ config, filters, setFilters, revision, onDay, onDiscountsSaved, device }: {
+  device: string;
   config: Config; filters: Filters; setFilters: (f: Filters) => void; revision: string;
   onDay: (day: string) => void; onDiscountsSaved: (enabled: boolean) => void;
 }) {
@@ -34,7 +35,7 @@ export function Overview({ config, filters, setFilters, revision, onDay, onDisco
   const [pendingDiscounts, setPendingDiscounts] = useState<boolean | null>(null);
   const [saveError, setSaveError] = useState('');
   const discounts = pendingDiscounts ?? config.settings.showDiscountsOnOverview ?? false;
-  const [result, setResult] = useState<{ period: Period; discounts: boolean; data: OverviewData } | null>(null);
+  const [result, setResult] = useState<{ device: string; period: Period; discounts: boolean; data: OverviewData } | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   const [retry, setRetry] = useState(0);
@@ -53,12 +54,12 @@ export function Overview({ config, filters, setFilters, revision, onDay, onDisco
   useEffect(() => {
     const controller = new AbortController(); setLoading(true); setError('');
     api<OverviewData>(`overview?${query({ period, ...filters, discounts: String(discounts) })}`, undefined, controller.signal)
-      .then(data => { if (!controller.signal.aborted) setResult({ period, discounts, data }); })
+      .then(data => { if (!controller.signal.aborted) setResult({ device, period, discounts, data }); })
       .catch(e => { if (!controller.signal.aborted) setError(e.message); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [period, filters.project, filters.model, filters.scope, revision, retry, discounts]);
-  const data = result?.period === period && result.discounts === discounts ? result.data : null;
+  }, [period, filters.project, filters.model, filters.scope, revision, retry, discounts, device]);
+  const data = result?.device === device && result.period === period && result.discounts === discounts ? result.data : null;
   const timezone = config.settings.timezone;
   const weeklyDescription = 'Статистика с начала текущего недельного окна лимита Codex';
   const values = (key: keyof Totals | 'cost') => data?.series.map(point => Object.values(point.models).reduce((n, t) => n + (key === 'cost' ? Number(t.cost.low) : typeof t[key] === 'number' ? t[key] as number : 0), 0)) || [];
@@ -78,7 +79,7 @@ export function Overview({ config, filters, setFilters, revision, onDay, onDisco
         ? data.weeklyResetAt === null ? weeklyDescription : `${weeklyDescription} · расчётное начало ${dateTime(data.start, timezone, true)}`
         : `${dateOnly(data.start, timezone)} — ${dateOnly(data.end, timezone)}`}</span>{data.weeklyResetAt !== null && <span>{loading ? 'Обновляем…' : `${exact(totals!.calls)} ответов модели`} <span className="dot-separator">·</span> {timezone}</span>}</div>
       {data.weeklyResetAt === null ? <section className="panel">
-        <Empty title="Граница текущего окна пока неизвестна">Статистика появится, когда в журналах Codex будет время следующего недельного сброса.</Empty>
+        <Empty title="Граница текущего окна пока неизвестна">{config.remote.enabled?'Для общего отчёта время сброса должно совпадать на всех устройствах. Выберите отдельное устройство или период «7 дней».':'Статистика появится, когда в журналах Codex будет время следующего недельного сброса.'}</Empty>
       </section> : <>
       <div className="stats-grid">
         <section className={discounts ? 'stat-card featured with-discounts' : 'stat-card featured'}>

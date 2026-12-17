@@ -1,8 +1,9 @@
-import type { PriceSnapshot, Settings, SyncStatus } from '../shared/types';
+import type { PriceSnapshot, Settings, SyncStatus, RemoteConfig } from '../shared/types';
 
 export interface Config {
   settings: Settings;
   prices: PriceSnapshot;
+  remote: RemoteConfig;
   options: { projects: { id: string; name: string }[]; models: string[] };
 }
 export type Status = SyncStatus & { dataVersion: string };

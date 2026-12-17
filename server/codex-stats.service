@@ -1,0 +1,20 @@
+[Unit]
+Description=Codex Stats LAN server
+After=network.target
+
+[Service]
+Type=simple
+User=codex-stats
+Group=codex-stats
+WorkingDirectory=/var/lib/codex-stats
+ExecStart=/usr/local/bin/codex-stats-server -data /var/lib/codex-stats -listen :8080
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

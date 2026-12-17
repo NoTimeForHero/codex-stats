@@ -109,12 +109,12 @@ function Detail({ id, timezone, revision, close }: { id: string; timezone: strin
           <Origins origins={agent.thread.origins} /><TokenTable totals={agent.totals} />
           <p className="fine-print">Собственный расход подагента · время: {duration(agent.duration)} · {costNote(agent.totals)}</p>
         </details>)}
-      </div> : <Empty title="Подагентов нет">В локальных данных не обнаружены дочерние чаты.</Empty>)}
+      </div> : <Empty title="Подагентов нет">В выбранных данных не обнаружены дочерние чаты.</Empty>)}
       <p className="fine-print">ID чата: <code>{data.row.thread.id}</code> · Полные сообщения и вывод инструментов не сохраняются в индексе статистики.</p>
     </div>}
   </div></div>;
 }
-export function History({ config, filters, setFilters, revision, activityDay, clearDay }: { config: Config; filters: Filters; setFilters: (f: Filters) => void; revision: string; activityDay: string; clearDay: () => void }) {
+export function History({ config, filters, setFilters, revision, activityDay, clearDay, device }: { device:string; config: Config; filters: Filters; setFilters: (f: Filters) => void; revision: string; activityDay: string; clearDay: () => void }) {
   const [search, setSearch] = useState(''), [debounced, setDebounced] = useState('');
   const [archived, setArchived] = useState('all'), [from, setFrom] = useState(''), [to, setTo] = useState('');
   const [page, setPage] = useState<HistoryPage | null>(null), [error, setError] = useState('');
@@ -127,6 +127,7 @@ export function History({ config, filters, setFilters, revision, activityDay, cl
   const fromMs = from ? DateTime.fromISO(from, { zone: config.settings.timezone }).startOf('day').toMillis() : undefined;
   const toMs = to ? DateTime.fromISO(to, { zone: config.settings.timezone }).endOf('day').toMillis() : undefined;
   const params = query({ ...filters, search: debounced, archived, from: fromMs, to: toMs, activityDay });
+  useEffect(()=>setSelected(null),[device]);
   const invalidRange = !!from && !!to && from > to;
   useEffect(() => {
     const controller = new AbortController(); moreController.current?.abort(); const current = ++generation.current;
@@ -137,7 +138,7 @@ export function History({ config, filters, setFilters, revision, activityDay, cl
     return () => { controller.abort(); moreController.current?.abort(); };
     // The list keeps a snapshot when dataVersion changes; only explicit refresh loads it again.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [params, refresh, invalidRange]);
+  }, [params, refresh, invalidRange, device]);
   async function loadMore() {
     if (!page?.nextCursor || loading) return;
     const current = generation.current, controller = new AbortController(); moreController.current = controller;

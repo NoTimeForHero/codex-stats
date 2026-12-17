@@ -69,7 +69,7 @@ function Wait-ProcessGone([Diagnostics.Process]$Process, [int]$Milliseconds = 10
 
 try {
     Assert-Condition ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) 'Desktop verification requires Windows.'
-    foreach ($taskRequired in @('CodexStats.exe', 'CodexStats.exe.config', 'Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll', 'WebView2Loader.dll', 'splash\loading.html', 'splash\app_logo.png', 'app\desktop-manifest.json', 'app\dist\server\main.js', 'app\dist\client\index.html')) {
+    foreach ($taskRequired in @('CodexStats.exe', 'CodexStats.exe.config', 'Autostart.ps1', 'Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll', 'WebView2Loader.dll', 'splash\loading.html', 'splash\app_logo.png', 'app\desktop-manifest.json', 'app\dist\server\main.js', 'app\dist\client\index.html')) {
         Assert-Condition (Test-Path -LiteralPath (Join-Path $taskDesktop $taskRequired) -PathType Leaf) ('Missing release file: ' + $taskRequired)
     }
     $taskManifest = Get-Content -LiteralPath (Join-Path $taskApp 'desktop-manifest.json') -Raw | ConvertFrom-Json

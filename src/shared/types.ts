@@ -85,6 +85,17 @@ export interface PriceSnapshot {
 export interface SyncStatus {
   running: boolean; completed: number; total: number; phase: string;
   lastError: string | null; report: ImportReport | null; dataVersion: string;
+  remote?: RemoteStatus;
+}
+
+export interface RemoteConfig {
+  enabled: boolean; host: string; port: number; name: string; fingerprint: string; hasKey: boolean;
+}
+export interface RemoteDevice { id: string; name: string; rev: string; updated: number }
+export interface RemoteStatus {
+  enabled: boolean; id: string; selected: string; devices: RemoteDevice[];
+  busy: boolean; error: string | null; lastSync: number | null; pending: number;
+  incomplete: boolean;
 }
 
 export interface Cost { low: string; high: string; unpriced: number; priced: number; ranged: number; unpricedCalls: number }

@@ -7,6 +7,7 @@ import { periods, type Period } from '../shared/types.js';
 import type { Filters } from './analytics.js';
 import { validateSettings } from './config.js';
 import { Engine,HttpError } from './engine.js';
+import { RemoteError } from './remote-http.js';
 import { discoverWsl } from './wsl.js';
 
 export function parseFilters(query:Record<string,unknown>):Filters {
@@ -40,12 +41,30 @@ export async function createApp(options:{directory?:string;port?:number;dev?:boo
     if(request.url.startsWith('/api/'))reply.header('Cache-Control','no-store');
   });
   app.setErrorHandler((error,_request,reply)=>{
+    if(error instanceof RemoteError)return reply.code(400).send({error:error.message});
     const status=error instanceof HttpError?error.statusCode:((error as any).statusCode>=400&&(error as any).statusCode<500?(error as any).statusCode:500);
     reply.code(status).send({error:error instanceof HttpError?error.message:status<500?'Неверный запрос. Проверьте введённые данные.':'Не удалось обработать запрос. Повторите действие.'});
   });
   app.get('/api/health',async()=>({application:'codex-stats',instance:options.instance??null,pid:process.pid}));
   app.get('/api/status',async()=>engine.status());
-  app.get('/api/config',async()=>({settings:engine.settings,prices:engine.analytics.prices,options:engine.analytics.options()}));
+  app.get('/api/config',async()=>({settings:engine.settings,prices:engine.analytics.prices,options:engine.view.options(),remote:engine.remote.settings()}));
+  app.get('/api/tray',async()=>engine.remote.status());
+  app.post('/api/tray',async request=>{
+    const value=(request.body as {background?:unknown})?.background;
+    if(typeof value!=='boolean')throw new HttpError(400,'Неизвестный режим окна.');
+    engine.tray(value);return {background:value};
+  });
+  app.post('/api/remote/check',async request=>{await engine.remote.check(request.body);return {ok:true};});
+  app.post('/api/remote/settings',async request=>{
+    await engine.remote.configure(request.body);
+    engine.pager.clear();
+    if(engine.remote.enabled)engine.sync(true);
+    return engine.remote.settings();
+  });
+  app.post('/api/remote/select',async request=>{
+    engine.remote.select((request.body as {id?:unknown})?.id);
+    engine.pager.clear();return engine.remote.status();
+  });
   app.get('/api/wsl',async()=>{
     try{return {distros:await discoverWsl()};}
     catch{throw new HttpError(503,'Не удалось прочитать список WSL. Проверьте доступность службы WSL.');}
@@ -63,9 +82,9 @@ export async function createApp(options:{directory?:string;port?:number;dev?:boo
   });
   app.get('/api/thread/:id',async request=>{
     const id=(request.params as {id:string}).id;
-    const detail=engine.analytics.detail(id);if(!detail)throw new HttpError(404,'Чат не найден в локальной истории.');return detail;
+    const detail=engine.view.detail(id);if(!detail)throw new HttpError(404,'Чат не найден в выбранной истории.');return detail;
   });
-  app.post('/api/sync',async()=>({started:engine.sync()}));
+  app.post('/api/sync',async()=>({started:engine.sync(true)}));
   app.post('/api/prices/refresh',async()=>engine.refreshPrices());
   app.post('/api/rebuild',async()=>({started:engine.rebuild()}));
   app.post('/api/settings/overview',async request=>{

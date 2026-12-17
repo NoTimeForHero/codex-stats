@@ -18,7 +18,7 @@ using Microsoft.Web.WebView2.WinForms;
 [assembly: System.Reflection.AssemblyDescription("Локальная статистика Codex GUI для Windows и WSL")]
 [assembly: System.Reflection.AssemblyCompany("Codex Stats")]
 [assembly: System.Reflection.AssemblyProduct("Codex Stats")]
-[assembly: System.Reflection.AssemblyVersion("0.3.0.0")]
+[assembly: System.Reflection.AssemblyVersion("0.4.0.0")]
 
 namespace CodexStats.Desktop
 {
@@ -28,6 +28,7 @@ namespace CodexStats.Desktop
         [STAThread]
         private static int Main(string[] args)
         {
+            bool tray = args.Contains("--tray");
             bool check = args.Contains("--check-environment"), selfTest = args.Contains("--self-test");
             int fixture = Array.IndexOf(args, "--job-fixture");
             if (check || selfTest || fixture >= 0)
@@ -58,7 +59,7 @@ namespace CodexStats.Desktop
                     bool acquired;
                     try { acquired = mutex.WaitOne(0); }
                     catch (AbandonedMutexException) { acquired = true; }
-                    if (!acquired && !check) { ActivateExisting(name); return 0; }
+                    if (!acquired && !check) { if (!tray) ActivateExisting(name); return 0; }
                     try
                     {
                         NodeEnvironment node;
@@ -68,7 +69,7 @@ namespace CodexStats.Desktop
                         log.Write("environment", "Node " + node.Version + " ABI " + node.Abi + "; WebView2 " + webview);
                         Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
                         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
-                        using (DesktopContext app = new DesktopContext(home, name, node, log))
+                        using (DesktopContext app = new DesktopContext(home, name, node, log, tray))
                         {
                             Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs e) { log.Write("ui-error", e.Exception.ToString()); app.ReportFatal(e.Exception); };
                             Application.Run(app);
@@ -109,11 +110,11 @@ namespace CodexStats.Desktop
         }
     }
 
-    internal sealed class DesktopContext : ApplicationContext
+    internal sealed partial class DesktopContext : ApplicationContext
     {
         private const string LoadingUrl = "https://codex-stats.local/loading.html";
         private readonly Form form;
-        private readonly WebView2 web;
+        private WebView2 web;
         private readonly string home, pipeName;
         private readonly NodeEnvironment node;
         private readonly LauncherLog log;
@@ -139,7 +140,7 @@ namespace CodexStats.Desktop
         private bool updatesClient;
         private System.Threading.Timer shutdownWatchdog;
         public bool RestartRequested { get; private set; }
-        public DesktopContext(string home, string pipeName, NodeEnvironment node, LauncherLog log)
+        public DesktopContext(string home, string pipeName, NodeEnvironment node, LauncherLog log, bool tray)
         {
             this.home = home; this.pipeName = pipeName; this.node = node; this.log = log;
             Version assembly = typeof(Program).Assembly.GetName().Version;
@@ -151,8 +152,6 @@ namespace CodexStats.Desktop
             form = new Form { Text = "Codex Stats", Width = 1180, Height = 820, MinimumSize = new Size(840, 600), BackColor = Color.FromArgb(13, 13, 21), StartPosition = FormStartPosition.CenterScreen, AutoScaleMode = AutoScaleMode.Dpi, ShowInTaskbar = true, Opacity = 0 };
             try { form.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
             RestoreBounds();
-            web = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = form.BackColor };
-            form.Controls.Add(web);
             updateBar = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 2, RowCount = 1, Padding = new Padding(16, 4, 16, 4), BackColor = Color.FromArgb(35, 33, 51), Visible = false };
             updateBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             updateBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -165,19 +164,23 @@ namespace CodexStats.Desktop
             {
                 if (allowClose) return;
                 e.Cancel = true;
-                if (!closing) await Shutdown();
+                if (!closing) await CloseWindow(e.CloseReason == CloseReason.UserClosing);
             };
             form.FormClosed += delegate { log.Write("window-closed", "exiting application message loop"); ExitThread(); };
             IntPtr created = form.Handle;
             stageTimer = new System.Windows.Forms.Timer { Interval = 200 };
-            stageTimer.Tick += delegate { FlushStage(); }; stageTimer.Start();
+            stageTimer.Tick += delegate { FlushStage(); };
             ListenForActivation();
-            form.BeginInvoke((Action)(async delegate { await Initialize(); }));
+            form.BeginInvoke((Action)(async delegate { if (tray) await StartTray(); else OpenWindow(); }));
         }
         private async Task Initialize()
         {
             try
             {
+                web = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = form.BackColor };
+                form.Controls.Add(web);
+                web.SendToBack();
+                stageTimer.Start();
                 string splash = Path.Combine(Program.BaseDirectory, "splash");
                 if (!File.Exists(Path.Combine(splash, "loading.html"))) throw new InvalidOperationException("Не найден splash/loading.html. Распакуйте полный архив приложения.");
                 Directory.CreateDirectory(Path.Combine(home, "WebView2"));
@@ -218,7 +221,15 @@ namespace CodexStats.Desktop
                 if (closing) return;
                 shown = true; form.Opacity = 1; form.Show(); Activate();
                 log.Write("window-visible", Json.Write(new { handle = form.Handle.ToInt64(), visible = form.Visible, opacity = form.Opacity, showInTaskbar = form.ShowInTaskbar, clientWidth = web.ClientSize.Width, clientHeight = web.ClientSize.Height }));
-                runTask = Run(); await runTask;
+                if (server != null && runningVersion != null)
+                {
+                    await LocalRequest("tray", "{\"background\":false}");
+                    await NavigateDashboard(server.Completion, runCancel.Token);
+                    log.Write("dashboard-ready", serverOrigin);
+                    if (updateTask == null) updateTask = CheckForUpdates(runCancel.Token);
+                }
+                else { runTask = Run(); await runTask; }
+                if (!closing && runningVersion != null) await RefreshTray();
             }
             catch (Exception e) { if (!closing) ReportFatal(e); }
         }
@@ -230,7 +241,7 @@ namespace CodexStats.Desktop
             await Tasks.Timeout(splashReady.Task, TimeSpan.FromSeconds(20), CancellationToken.None, "Загрузочная страница WebView2 не ответила. Проверьте целостность splash/loading.html.");
             log.Write("splash-ready", "DOM and images ready");
         }
-        private async Task Run()
+        private async Task Run(bool background = false)
         {
             if (closing || runActive) return;
             runActive = true;
@@ -243,20 +254,21 @@ namespace CodexStats.Desktop
                 foreach (LaunchPackage candidate in updater.Candidates())
                 {
                     cancel.ThrowIfCancellationRequested();
-                    if (web.Source == null || web.Source.AbsoluteUri != LoadingUrl) await LoadSplash();
+                    if (background && candidate.Trial) continue;
+                    if (!background && (web.Source == null || web.Source.AbsoluteUri != LoadingUrl)) await LoadSplash();
                     try
                     {
                         cancel.ThrowIfCancellationRequested();
                         updater.Begin(candidate);
-                        await StartDashboard(candidate, cancel);
+                        await StartDashboard(candidate, cancel, background);
                         cancel.ThrowIfCancellationRequested();
                         updater.Confirm(candidate);
-                        log.Write("dashboard-ready", serverOrigin);
+                        log.Write(background ? "tray-ready" : "dashboard-ready", serverOrigin);
                         runningVersion = candidate.Version;
                         updatePhase = updateResult = updateError = null;
                         releaseOffer = null;
                         MonitorServer(server.Completion, cancel);
-                        updateTask = CheckForUpdates(cancel);
+                        if (!background) updateTask = CheckForUpdates(cancel);
                         return;
                     }
                     catch (Exception e)
@@ -279,7 +291,7 @@ namespace CodexStats.Desktop
             finally { runActive = false; }
             if (failure != null && !closing) await ShowError(failure);
         }
-        private async Task StartDashboard(LaunchPackage candidate, CancellationToken cancel)
+        private async Task StartDashboard(LaunchPackage candidate, CancellationToken cancel, bool background)
         {
             browserExitedDuringLaunch = false;
             job = new ProcessJob();
@@ -288,10 +300,11 @@ namespace CodexStats.Desktop
             FlushStage();
             RuntimeInstaller installer = new RuntimeInstaller(home, candidate.Directory, node, job, log, Stage, cancel);
             string runtime = await installer.Prepare(); cancel.ThrowIfCancellationRequested();
-            Stage("server", "Запускаем локальный сервер", "Статистика остаётся на этом компьютере");
+            Stage("server", "Запускаем локальный сервер", "Подключаем локальный индекс");
             string instance = Guid.NewGuid().ToString("D");
             TaskCompletionSource<Dictionary<string, object>> ready = new TaskCompletionSource<Dictionary<string, object>>(TaskCreationOptions.RunContinuationsAsynchronously);
             Dictionary<string, string> env = new Dictionary<string, string>();
+            env["CODEX_STATS_TRAY"] = background ? "1" : "0";
             env["CODEX_STATS_DESKTOP"] = "1"; env["CODEX_STATS_INSTANCE"] = instance; env["CODEX_STATS_PORT"] = "0"; env["CODEX_STATS_DATA_DIR"] = home;
             server = job.Start(node.Executable, new string[] { Path.Combine(runtime, "dist", "server", "main.js") }, runtime, env,
                 delegate(string line)
@@ -315,6 +328,10 @@ namespace CodexStats.Desktop
             if (!Int32.TryParse(Json.Text(info, "port"), out port) || port < 1 || port > 65535 || !Int32.TryParse(Json.Text(info, "pid"), out pid) || pid != active.Id) throw new InvalidOperationException("Сервер вернул неверные сведения о готовности.");
             serverOrigin = "http://127.0.0.1:" + port;
             await CheckHealth(serverOrigin, instance, pid, cancel);
+            if (!background) await NavigateDashboard(lifetime, cancel);
+        }
+        private async Task NavigateDashboard(Task<int> lifetime, CancellationToken cancel)
+        {
             Stage("open", "Открываем дэшборд", "Сервер готов, загружаем интерфейс"); FlushStage();
             TaskCompletionSource<bool> page = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             dashboardReady = page;
@@ -427,7 +444,7 @@ namespace CodexStats.Desktop
 
         private void PostDashboardMessage(object message)
         {
-            if (!closing && web.CoreWebView2 != null && web.Source != null && IsServerUrl(web.Source.AbsoluteUri))
+            if (!closing && web != null && web.CoreWebView2 != null && web.Source != null && IsServerUrl(web.Source.AbsoluteUri))
                 web.CoreWebView2.PostWebMessageAsJson(Json.Write(message));
         }
 
@@ -511,6 +528,7 @@ namespace CodexStats.Desktop
         private async Task ShowError(Exception error)
         {
             log.Write("startup-error", error.ToString());
+            if (web == null) { ReportFatal(error); return; }
             updateBar.Hide();
             runningVersion = null;
             if (runCancel != null) runCancel.Cancel();
@@ -534,7 +552,7 @@ namespace CodexStats.Desktop
         }
         private void FlushStage()
         {
-            if (closing || web.CoreWebView2 == null || web.Source == null || web.Source.AbsoluteUri != LoadingUrl) return;
+            if (closing || web == null || web.CoreWebView2 == null || web.Source == null || web.Source.AbsoluteUri != LoadingUrl) return;
             object pending;
             lock (stageLock) { pending = pendingStage; pendingStage = null; }
             if (pending != null) web.CoreWebView2.PostWebMessageAsJson(Json.Write(pending));
@@ -551,6 +569,7 @@ namespace CodexStats.Desktop
                 if (!fromSplash)
                 {
                     if (type == "dashboard-ready" && dashboardReady != null) dashboardReady.TrySetResult(true);
+                    else if (type == "tray-settings") await RefreshTray();
                     else if (type.StartsWith("updates-", StringComparison.Ordinal)) await HandleUpdateMessage(type);
                     return;
                 }
@@ -585,6 +604,7 @@ namespace CodexStats.Desktop
         private async Task Shutdown()
         {
             closing = true;
+            if (trayIcon != null) trayIcon.Visible = false;
             shutdownWatchdog = new System.Threading.Timer(delegate
             {
                 // Last-resort protection against a blocked native WebView2 Dispose.
@@ -648,7 +668,7 @@ namespace CodexStats.Desktop
                             {
                                 char[] chars = new char[16];
                                 int count = await Tasks.Timeout(reader.ReadAsync(chars, 0, chars.Length), TimeSpan.FromSeconds(2), CancellationToken.None, "activation");
-                                if (new string(chars, 0, count).Trim() == "activate" && !closing) form.BeginInvoke((Action)Activate);
+                                if (new string(chars, 0, count).Trim() == "activate" && !closing) form.BeginInvoke((Action)OpenWindow);
                             }
                         }
                     }
@@ -703,7 +723,9 @@ namespace CodexStats.Desktop
                     cancellation.Dispose();
                 }
                 log.Write("context-dispose", "disposing WebView2");
-                try { web.Dispose(); } catch (Exception e) { log.Write("webview-dispose-error", e.Message); }
+                if (trayIcon != null) trayIcon.Dispose();
+                if (trayMenu != null) trayMenu.Dispose();
+                try { if (web != null) web.Dispose(); } catch (Exception e) { log.Write("webview-dispose-error", e.Message); }
                 log.Write("context-dispose", "disposing Form");
                 try { form.Dispose(); } catch (Exception e) { log.Write("form-dispose-error", e.Message); }
             }

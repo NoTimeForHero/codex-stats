@@ -4,6 +4,9 @@ coverage/
 .cache/
 .local/
 /data/
+/server/data/
+/server/server
+/server/server.exe
 /exports/
 /logs/
 /docs/private/
