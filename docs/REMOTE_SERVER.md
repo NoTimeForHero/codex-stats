@@ -11,7 +11,7 @@
 | `armv7l` | `codex-stats-server-linux-armv7` |
 | `aarch64` | `codex-stats-server-linux-arm64` |
 
-Скопируйте подходящий файл на Pi под именем `codex-stats-server`. Для постоянной работы скопируйте рядом [codex-stats.service](../server/codex-stats.service). Пример для ARMv7 из PowerShell в корне проекта, где `pi@raspberrypi.local` нужно заменить на свой адрес.
+Готовые бинарники Linux ARMv7 и ARM64 доступны в [релизах GitHub](https://github.com/NoTimeForHero/codex-stats/releases/latest); при сборке из исходников они находятся в `dist`. Скопируйте подходящий файл на Pi под именем `codex-stats-server`. Для постоянной работы скопируйте рядом [codex-stats.service](../server/codex-stats.service). Пример для ARMv7 из PowerShell в корне проекта, где `pi@raspberrypi.local` нужно заменить на свой адрес.
 
 ```powershell
 scp.exe .\dist\codex-stats-server-linux-armv7 pi@raspberrypi.local:codex-stats-server

@@ -73,7 +73,8 @@ export class Transport {
         });
       });
       req.on('error',reject);
-      req.setTimeout(20000,()=>req.destroy(new Error('timeout')));
+      // Publishing a large snapshot can take minutes on an SD-card-based Pi.
+      req.setTimeout(endpoint==='push' ? 300000 : 20000,()=>req.destroy(new Error('timeout')));
       req.end(body);
     });
   }
